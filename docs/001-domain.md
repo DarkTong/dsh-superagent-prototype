@@ -42,6 +42,8 @@ The Executor, with its Sessions and directories, is outside the domain and conne
 
 Aggregates: a Source holds its read position. A Thread holds its Subscriptions, its running Eval, which runs serially and merges Triggers that arrive meanwhile into the next batch, and its Decision history. A Ticket holds its Assignments, Channels and Inputs, and refers to Decisions by id.
 
+A closed Thread is one the Source reports closed, such as a pull request merged or closed; an issue carries no such state. When a Ticket ends as `merged`, `closed` or `dropped`, a Source may close the Thread its Trigger started the Ticket from, since only the Source holds the Channel that can write it. The 工蜂 Source does so for an issue, and only for an issue the agent itself opened, which it recognizes by the disclosure line that begins its writing: an issue a person opened is their record, and whether it is done is their judgment. A `stopped` Ticket, one a person ended, and a `failed` or `blocked` report close nothing, and no merge request is ever closed this way, since it has its own merged and closed states. What the Source decided is recorded against the Ticket, so the decision is made once however often the Source polls.
+
 ## Rejected concepts
 
 | Rejected | Reason |
@@ -65,10 +67,10 @@ The concepts above and their rules are reusable. The Source implementations, the
 
 | Part | In this repository |
 | --- | --- |
-| Source | Feishu: live events, history recovery, polling of subscribed topics. GitHub: notifications, subscribed Issues and pull requests, CI changes, pull requests merged or closed, and, where switched on, every new Issue, pull request and comment in the repository and the default branch's CI. 工蜂: polling each configured project's issues and merge requests, their comments, merge requests merged or closed, the AI code review of merge requests a Ticket follows, and their CI |
+| Source | Feishu: live events, history recovery, polling of subscribed topics. GitHub: notifications, subscribed Issues and pull requests, CI changes, pull requests merged or closed, and, where switched on, every new Issue, pull request and comment in the repository and the default branch's CI. 工蜂: polling each configured project's issues and merge requests, their comments, merge requests merged or closed, the AI code review of merge requests a Ticket follows, their CI, and the closing of an issue a Ticket started from |
 | Policy | Assessment rules, and each Source's allowed list, its sync, its bot list and its admission table |
 | Executor | A DSH Executor Session and a directory per Ticket, in an execution environment whose variables the Executor and the Sources register |
-| Channel | Feishu topic replies, GitHub comments and review thread replies, 工蜂 comments on issues and merge requests |
+| Channel | Feishu topic replies, GitHub comments and review thread replies, 工蜂 comments and the closing of an issue a Ticket started from |
 
 ## Glossary
 

@@ -47,7 +47,8 @@ export const KV = {
     cursor: family<string, [number: number]>('github-cursor:'),
     stream: family<{ since: string; started: Record<string, string>; etag?: string }, [stream: string]>('github-stream:'),
     branchCi: record<{ branch?: string; failures?: string[]; revision: number }>('github-branch-ci'),
-    ci: family<{ fingerprint: string; revision: number }, [number: number]>('github-ci:') },
+    ci: family<{ fingerprint: string; revision: number }, [number: number]>('github-ci:'),
+    terminal: family<string, [ticket: string, number: number]>('github-terminal:') },
   /**
    * Feishu Source: known chats (`true` for direct messages); per-chat history cursor and active topics mapped from topic ID
    * to last-seen timestamp; and per-polled-thread seen message IDs and initialization flag.
@@ -65,5 +66,7 @@ export const KV = {
     cursor: family<string, [thread: string]>('gongfeng-cursor:'),
     ci: family<{ fingerprint: string; revision: number }, [thread: string]>('gongfeng-ci:'),
     /** Each merge request's reported AI findings, its last completed patch/head, and the number of reported findings. */
-    review: family<{ seen: string[]; revision: number; reviewId?: number; patchSet?: number; head?: string }, [thread: string]>('gongfeng-review:') },
+    review: family<{ seen: string[]; revision: number; reviewId?: number; patchSet?: number; head?: string }, [thread: string]>('gongfeng-review:'),
+    /** What a Ticket's ending decided about the issue it started from, so that decision is made once and never repeated. */
+    origin: family<{ at: string; outcome: 'left-for-person' | 'already-closed' | 'closed' }, [ticket: string]>('gongfeng-origin:') },
 }

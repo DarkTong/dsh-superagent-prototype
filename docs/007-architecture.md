@@ -375,9 +375,11 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
 | `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
 | `src/sources/gongfeng.ts` | The 工蜂 kind and plugin entry, exported as `./gongfeng-watch`: a poll round of each project's issues and merge requests with their comments, the merge requests of open Tickets with their CI and latest AI review by patch/head, and subscribed Threads. AI findings fan out only to those existing Tickets, and their admission row stays ignore |
-| `src/sources/gongfeng-trigger.ts` | 工蜂 issues, merge requests, comments and AI review findings as Triggers, the Thread ids they belong to, 工蜂 page addresses, and the `DISCLOSURE` line and marker that tell the agent's writing from the account it shares (`automated`, `automatedBody`) |
+| `src/sources/disclosure.ts` | The `DISCLOSURE` line and `AUTOMATION_MARKER` that tell the agent's writing from a human's when both share one account, and the `automated` / `automatedBody` predicates over them |
+| `src/sources/gongfeng-trigger.ts` | 工蜂 issues, merge requests, comments and AI review findings as Triggers, the Thread ids they belong to, 工蜂 page addresses, re-exporting the shared `disclosure.ts` markers that tell the agent's writing from the account it shares |
 | `src/sources/gongfeng-pull.ts` | The merge request rules: which merge requests a Ticket follows (`claimMerge`, `observeMerge`), the closes it reports to the Engine, and `mergeEndNotices`, the chat notice of a Ticket that ended merged or closed |
 | `src/sources/gongfeng-channel.ts` | The 工蜂 Channel: comments on issues and merge requests, `sent` or `gone`, each opening with `DISCLOSURE` |
+| `src/sources/gongfeng-issue.ts` | The issue a Ticket started from: `originIssue` reads it from the Trigger, and `pollOriginIssues` closes it once the Ticket ends as merged, closed or dropped, only when its description opens with the disclosure line, recording that decision per Ticket so a later round repeats neither |
 | `src/sources/gongfeng-read.ts` | Combined commit status, completed AI review snapshots (`readReview`), the `gongfeng/` resources including `mr/<iid>/review`, and `gongfengThreadContext`: an issue's or merge request's conversation by page, or an AI finding without ordinary-note fallback |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |
@@ -415,6 +417,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/sources.spec.ts` | The Feishu and GitHub Sources on a `SourceContext`: translation, polls and read positions, the pull request rules, health |
 | `tests/commands.spec.ts` | CLI calls as the deployment's accounts, the Channels' answers, and repository-scoped GitHub calls |
 | `tests/feishu-read.spec.ts`, `tests/github-read.spec.ts`, `tests/gongfeng.spec.ts` | Feishu, GitHub and 工蜂 reads, and the 工蜂 Source on a `SourceContext`: translation, polls, merge request rules, Channel and CI |
+| `tests/github-disclosure.spec.ts` | The shared-account discrimination on GitHub: a person's message without the marker or disclosure line is human, the agent's own writing is not |
+| `tests/gongfeng-issue.spec.ts` | Closing a Ticket's origin issue: an issue the agent opened closes, a person's does not, a stopped or open Ticket closes nothing, and a recorded decision is not repeated |
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
 | `tests/background.spec.ts` | Waiting for a worker's shell jobs and subagents: an end that woke it, and a host that stops |

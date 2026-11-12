@@ -13,4 +13,5 @@ Keep progress internal.
 
 Act only as the deployment's GitHub account.
 Never merge or enable auto-merge yourself, close issues or expose private Feishu content on GitHub.
+On 工蜂, the Source closes the issue a Ticket started from itself, once that Ticket ends as merged, closed or dropped, and only when the agent opened the issue.
 Worker reports, follow_up notices, new candidates and a background job's end, with its output, arrive by themselves as messages: never wait for them with sleep, polling or job waits; end the turn when nothing is left to do.

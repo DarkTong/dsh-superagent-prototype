@@ -7,6 +7,7 @@ import { validItems, type Tally } from '../infra/commands.ts'
 import { KV } from '../kv.ts'
 import { gongfengLink, sendGongfeng } from './gongfeng-channel.ts'
 import { ciCounts, ciFailures, ciSummary, gongfengThreadContext, mergeChecks, readReview } from './gongfeng-read.ts'
+import { pollOriginIssues } from './gongfeng-issue.ts'
 import { mergeEndNotices, mergeOf, observeMerge, readMerge, type Merge } from './gongfeng-pull.ts'
 import { ciTrigger, gongfengAddress, gongfengPage, gongfengThreadId, gongfengTime, GongfengItemSchema, GongfengNoteSchema, itemTrigger, noteTrigger, noteTriggerId,
   reviewTrigger, reviewFindingKey, SOURCE, type GongfengItem, type GongfengKind, type GongfengNote, type GongfengProjectRef,
@@ -207,8 +208,9 @@ interface Round { started: string; signal?: AbortSignal | undefined; failures: s
 const newRound = (signal?: AbortSignal): Round => ({ started: new Date().toISOString(), signal, failures: [], tally: { skipped: 0 }, merges: new Map() })
 const stopped = (ctx: SourceContext, round: Round): boolean => !!round.signal?.aborted || !ctx.config(SOURCE)
 /**
- * One polling round: each configured project's streams, then the merge requests of open tickets with their CI, then the
- * Threads with Tickets. Each step and each item fails independently so every step runs before the round fails.
+ * One polling round: each configured project's streams, then the origin issues of ended tickets, then the merge requests
+ * of open tickets with their CI, then the Threads with Tickets. Each step and each item fails independently so every step
+ * runs before the round fails.
  */
 export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promise<void> {
   const round = newRound(signal)
@@ -225,6 +227,8 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
     if (!project.id) { round.failures.push(`${project.path}: project not resolved`); continue }
     await pollProject(ctx, round, project, config, since)
   }
+  // Closing the issue a Ticket started from is the Ticket's last write, so it happens before its merge requests are read.
+  round.failures.push(...await pollOriginIssues(ctx, signal, round.tally))
   await pollTicketMerges(ctx, signal, round)
   await pollThreads(ctx, signal, round)
   if (signal?.aborted) return

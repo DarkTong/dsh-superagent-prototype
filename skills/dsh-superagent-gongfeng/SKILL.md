@@ -22,3 +22,5 @@ Before substantial work on a new human request, call `orchestrator_ack` with its
 Immediately after creating or adopting a ticket's merge request, call `orchestrator_report` with `state: progress` and `merge_request` set to its iid; do not wait for checks or handoff. Read each original trigger and acknowledge new human requests before substantial work.
 
 When Delivery permits, `merge_merge_request` takes the MR's internal `id`, not `iid`, and merges at once; never merge against a hold or without required head approval.
+
+Closing an issue is the Source's work, not yours: once a Ticket ends as merged, closed or dropped, the Source closes the issue it started from, and only that issue when the agent opened it, which it tells by the disclosure line in the description. Never call `update_issue` with `state_event` yourself, and leave an issue a person opened alone; whether it is done is their judgment.
