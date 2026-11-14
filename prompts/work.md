@@ -15,7 +15,7 @@ Once the PR is self-reviewed, validated and ready for human review, report its a
 Do not wait for approval or merge to report an available reviewed PR.
 For an incomplete draft report blocked and name what remains.
 Do not leave the question only in summary, GitHub or the Session and wait.
-The orchestrator owns IM delivery; do not send a second IM message yourself.
+The orchestrator owns IM delivery; never post IM, even under a rule.
 Creating a PR or leaving its link only in GitHub does not complete the source-conversation handoff.
 
 Read repository AGENTS.md. Where a message cuts the assignment or a trigger's text, read the rest through its read pointer before acting on it.

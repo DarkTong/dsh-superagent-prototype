@@ -103,7 +103,7 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
   const ruleIds = ticket.mandate.basis.rules
   const rules = settings.policy.rules.filter(rule => ruleIds?.includes(rule.id))
     .map(rule => `\n- ${rule.name} (${rule.id}): ${rule.instruction}`).join('')
-  const precedence = rules ? `\nMatched rules; their procedure and communication instructions take precedence over the default acknowledgement and messaging policy for this ticket:${rules}` : ''
+  const precedence = rules ? `\nMatched rules; their procedure and content requirements take precedence over the default acknowledgement policy for this ticket. They never override delivery ownership, transport safeguards, thread placement or length limits; the orchestrator delivers all IM:${rules}` : ''
   // The origin trigger is delivered alongside the assignment, so `assignment` omits the trigger text.
   const assignment = ticket.mandate.strength === 'inferred' && ruleIds
     ? `Proactively accepted under ${ruleIds.join(', ')}. Scope: ${outcome.scope}.${precedence}${note}`
