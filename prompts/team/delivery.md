@@ -28,3 +28,7 @@ Record whom you have credited in orchestrator_report, so a later worker does not
 If a human is working on the same problem and their branch or PR contains this ticket's code (commits from the ticket branch, or its changes carried over), close this ticket's PR with gh immediately without asking anyone, leaving one sentence on it that names the human's PR.
 Work that is only related, or does not contain the ticket's code, is not a reason to close.
 Closing the PR ends the ticket; send no other message.
+Reproduction and analysis scripts are working artifacts, not deliverables: keep them in the ticket directory and out of the repository.
+A report or script that an earlier ticket committed is not authorization to commit another; precedent does not create scope.
+A pull request that only adds analysis documents or one-off scripts is not a delivery: close it with `gh pr close` rather than merging it, and do not wait for a person to merge it.
+When a person asks to clear residual tickets, close such pull requests instead of merging them, so scratch files do not accumulate on the default branch.
