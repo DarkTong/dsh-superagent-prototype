@@ -81,15 +81,13 @@ These wrappers and directories establish defaults, not a security boundary. A wo
 
 ## Merging
 
-Auto-merge is governed by the **Delivery requirements** prompt. The host has no merge-specific decision logic.
+Merging is governed by the **Delivery requirements** prompt. The host has no merge-specific decision logic.
 
-By default, the Executor never enables auto-merge as the agent account: GitHub attributes the merge to whoever enabled it. Delivery requirements must name another account's CLI for merging. Without one, people merge the pull request.
-
-The default instructions allow auto-merge only for a pull request opened for the Ticket, when it is ready, the required approvals cover the head commit, and additions plus deletions total fewer than 200 lines. Before pushing another revision, the Executor withdraws auto-merge.
+By default, the Executor merges its own ticket's pull request once it is ready, without waiting for a person; no auto-merge is involved, since GitHub does not offer it on a private repository without a paid plan. It rereads the pull request first and merges with `--match-head-commit`, so the merge applies to exactly the commit it verified. The default instructions allow this only for a pull request opened for the Ticket when it is ready and additions plus deletions total fewer than 200 lines; a larger change, or a UI change whose approval these instructions require and do not hold, waits for a person.
 
 工蜂 has no auto-merge: `merge_merge_request` merges immediately through the configured `gongfeng-mcp` account. An Executor calls it only when the Delivery requirements' readiness, size and approval conditions hold, and uses the merge request's internal `id`, not its `iid`. There is no separate merge account or CLI. A person's hold or an approval that does not cover the current head prevents the call.
 
-Reviews without a body, such as approvals, also arrive as Triggers and can wake an Executor waiting for review. These instructions govern the agent, not GitHub's merge rules. To enforce approvals, require them in branch protection and dismiss stale approvals. Omit the merge CLI or remove the auto-merge paragraph to require manual merging.
+Reviews without a body, such as approvals, also arrive as Triggers and can wake an Executor waiting for review. These instructions govern the agent, not GitHub's merge rules. To enforce approvals, require them in branch protection and dismiss stale approvals, which a private repository on a free plan cannot do; to require manual merging instead, remove the merge paragraph from the Delivery requirements.
 
 ### AI code review
 
