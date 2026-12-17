@@ -12,6 +12,7 @@ import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
 import { shellArgv } from '../infra/platform.ts'
 import type { Settings } from '../policy.ts'
 import type { Store } from '../app/store.ts'
+import { rateLimitPlan } from './rate-limit.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
@@ -356,6 +357,7 @@ export class DshExecutor implements Executor {
    * report with no Input delivered since, and stops its shell jobs and subagents, including jobs it left to a person.
    */
   stop(ticket: Ticket, assignment: Assignment, reason: string): void {
+    this.resuming.delete(assignment.id)
     this.transient.delete(assignment.id); this.transient.delete(`launch:${assignment.id}`)
     const report = assignment.report
     const busy = !!assignment.deliveredAt && !!report && assignment.deliveredAt >= report.at
@@ -479,7 +481,18 @@ export class DshExecutor implements Executor {
     const ctx = this.host.context
     this.disposers.push(ctx.on('agent/status', ({ agent, status }) => {
       // A turn that starts ends the look at its worker's background work; the turn's own idle looks afresh.
-      if (status === 'running') { this.settling.get(ticketOfSession(agent.id) ?? '')?.abort(); return }
+      if (status === 'running') {
+        this.settling.get(ticketOfSession(agent.id) ?? '')?.abort()
+        // A new turn, including a human follow-up, supersedes the pending wake.
+        const ticket = this.ticketOf(agent)
+        const active = ticket && runningAssignment(ticket)
+        if (ticket && active && active.rateLimit?.retryAt !== undefined) {
+          delete active.rateLimit.retryAt
+          this.resuming.delete(active.id)
+          this.host.store.tickets.save(ticket)
+        }
+        return
+      }
       // The turn a stop of the worker's subagents woke and cancelled is no turn of the worker's.
       if (status !== 'idle' || cancelled.delete(agent) || this.host.closing()) return
       const ticket = this.ticketOf(agent)
@@ -495,7 +508,17 @@ export class DshExecutor implements Executor {
     // history: a step that claimed it may be cancelled or fail before, which drops it.
     this.disposers.push(ctx.on('session/event', (session, event) => {
       const ticketId = ticketOfSession(session.id)
-      if (event.type !== 'user/message' || ticketId === undefined || event.data.source.kind !== 'dsh-superagent' || this.host.closing()) return
+      if (ticketId === undefined || this.host.closing()) return
+      if (event.type === 'tool/result' && event.data.message.isError === false) {
+        const ticket = this.host.store.tickets.get(ticketId)
+        const active = ticket && runningAssignment(ticket)
+        // Real work resets the consecutive count, but not the ceiling for this turn.
+        if (ticket && active && active.rateLimit?.consecutive && active.rateLimit.retryAt === undefined) {
+          active.rateLimit.consecutive = 0
+          this.host.store.tickets.save(ticket)
+        }
+      }
+      if (event.type !== 'user/message' || event.data.source.kind !== 'dsh-superagent') return
       const message = event.data
       void this.background(Promise.resolve().then(() => {
         const read = this.host.store.tickets.get(ticketId)?.inputs.filter(input => input.kind === 'trigger' && !input.readAt
@@ -507,7 +530,15 @@ export class DshExecutor implements Executor {
       const ticket = this.ticketOf(agent)
       const assignment = ticket && runningAssignment(ticket)
       if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing()) return
-      if (this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
+      if (assignment.rateLimit?.retryAt !== undefined) return
+      const limit = rateLimitPlan(error, assignment.rateLimit, Date.now())
+      if (limit) {
+        assignment.rateLimit = limit
+        this.host.store.tickets.save(ticket)
+        this.scheduleRateLimit(ticket.id, assignment.id, limit.retryAt!)
+        return
+      }
+      if (limit === undefined && this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
       void this.background(Promise.resolve().then(() => { this.failed(ticket.id, String(error)) }))
     }))
   }
@@ -527,6 +558,13 @@ export class DshExecutor implements Executor {
     for (const ticket of this.host.store.tickets.open().sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
       const running = runningAssignment(ticket), latest = latestAssignment(ticket)
       if (running) {
+        if (running.rateLimit?.retryAt !== undefined) {
+          this.scheduleRateLimit(ticket.id, running.id, running.rateLimit.retryAt)
+          continue
+        }
+        // A quiet worker watching its own MR should wait for a new message, not a host restart.
+        if (running.report?.state === 'waiting' && ticket.follows?.some(ref => ref.own)
+          && !ticket.undelivered.length && (!running.deliveredAt || running.deliveredAt < running.report.at)) continue
         // A restart within this process left DSH's Sessions, jobs and subagents running: they stop first. The inbox keeps an
         // Input that was handed over but not yet taken.
         this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)?.cancel({ kind: 'user' }, { keepInbox: true })
@@ -551,6 +589,48 @@ export class DshExecutor implements Executor {
     if (!transient(error) || tries >= TRANSIENT_TRIES) { this.transient.delete(key); return false }
     this.transient.set(key, tries + 1)
     return true
+  }
+  /** Resume the same worker, reserving a slot only when its provider cooldown has elapsed. */
+  private scheduleRateLimit(ticketId: string, assignmentId: string, retryAt: number): void {
+    if (this.resuming.has(assignmentId)) return
+    this.resuming.add(assignmentId)
+    const current = () => {
+      const ticket = this.host.store.tickets.get(ticketId)
+      const active = ticket && liveTicket(ticket) && runningAssignment(ticket)
+      return active && active.id === assignmentId && active.rateLimit?.retryAt === retryAt ? ticket : undefined
+    }
+    const wake = async (): Promise<void> => {
+      if (this.host.closing()) return
+      const ticket = current()
+      if (!ticket) return
+      const wait = () => this.after(SLOT_WAIT_MS, () => void this.background(wake()))
+      if (this.host.paused() || this.running(ticket)) return wait()
+      try { this.slots.reserve(ticketId, 'wake') } catch (error) {
+        if (error instanceof Later) return wait()
+        throw error
+      }
+      const sessionId = workerSessionId(ticketId)
+      try {
+        if (!this.host.context.agents.get(sessionId as SessionId))
+          await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker')
+        if (!current() || this.host.closing()) return
+        if (this.host.paused()) return wait()
+        await this.host.sessions.prompt(sessionId, `rate-limit:${assignmentId}:${retryAt}`,
+          'The provider rate limit interrupted your turn. Continue the same task from the last completed step. Check existing results before repeating side effects.',
+          'queue', () => {
+            if (!current() || this.host.closing() || this.host.paused()) throw new Later('Rate limit wake superseded or paused')
+          })
+      } catch (error) {
+        const stored = current()
+        if (!stored || this.host.closing()) return
+        if (error instanceof Later) return wait()
+        this.resuming.delete(assignmentId)
+        delete runningAssignment(stored)!.rateLimit
+        this.host.store.tickets.save(stored)
+        this.failed(ticketId, String(error))
+      } finally { this.slots.free(ticketId) }
+    }
+    this.after(Math.max(0, retryAt - Date.now()), () => void this.background(wake()))
   }
   /** Schedules a worker turn retry with exponential backoff after a transient provider or network error. */
   private resumeAfter(ticketId: string, assignmentId: string, error: unknown): void {
@@ -605,6 +685,12 @@ export class DshExecutor implements Executor {
     if (this.resuming.has(idle.id) || agent.status !== 'idle') return
     // A turn that ended as turns do starts the count of passing failures again.
     this.transient.delete(idle.id)
+    const stored = this.host.store.tickets.get(ticket.id)
+    const active = stored && runningAssignment(stored)
+    if (stored && active?.id === idle.id && active.rateLimit) {
+      delete active.rateLimit
+      this.host.store.tickets.save(stored)
+    }
     // The ticket while the Assignment that went idle runs it.
     const live = () => {
       const stored = this.host.store.tickets.get(ticket.id)

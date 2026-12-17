@@ -127,7 +127,13 @@ Sources poll subscribed Threads while a live Ticket subscribes, and for two week
 
 When an Executor Session reports `blocked` or `failed`, or fails to start or errors, which records `failed`, the Ticket takes no automatic Input.
 
-A passing failure of the model provider or the network, an HTTP 408, 429 or 5xx or a refused, reset or timed-out connection, is tried again first, three times with a growing backoff: a launch runs again, and a worker whose turn failed is told to go on; a failed prepare command is not tried again.
+A launch or a worker turn interrupted by a transient provider or network failure gets three retries with growing delays. A failed prepare command is never retried automatically.
+
+HTTP 429 during a worker turn has a separate policy. The worker waits 30 seconds, 1 minute, 2 minutes, 5 minutes and then up to three times at 15-minute intervals. A longer provider delay in retry_policy.retry_after or Retry-After takes precedence. A provider veto or a delay over 24 hours requires a person. Successful tool results reset only the consecutive failure count. Seven consecutive automatic retries remain the limit, even during a longer task.
+
+Most 429s allow at most 12 automatic resumes per interrupted turn. If the provider explicitly permits retrying temporary overload (code `14003` and `retry_policy.retry` set to `true`), a worker that made tool progress can continue in the same Session. It waits at least 15 minutes before resume 13 and at least 30 minutes before resume 25. Every resume beyond 12 requires the same explicit signal. The provider's longer wait still takes precedence. After 36 resumes the worker stops for human intervention. A normally completed turn clears the counters.
+
+A waiting worker releases its slot. The Assignment stores its deadline across host restarts. A scheduled wake rechecks the current Assignment, pause state and available slots before continuing in the same Session. A new turn supersedes a pending wake. An idle worker waiting on its own followed MR remains idle after restart until there is new input.
 
 Once failed, CI and bot messages are recorded on it, but they are not delivered and do not wake the Session.
 

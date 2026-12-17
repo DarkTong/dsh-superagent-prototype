@@ -699,6 +699,18 @@ describe('follow-up owners', () => {
   })
 })
 describe('interrupted assignments', () => {
+  it('stops a continuous series of idle assignments even if the very first worker went idle', () => {
+    const h = harness()
+    const id = accepted(h).ticketId!
+    for (let n = 0; n < 3; n++) {
+      h.engine.report(id, { state: 'waiting', summary: 'idle' })
+      h.engine.assignmentInterrupted(id, runningAssignment(h.repo.tickets.get(id)!)!.id)
+      h.settle()
+    }
+    const ticket = h.repo.tickets.get(id)!
+    expect(ticket.assignments).toHaveLength(3)
+    expect(runningAssignment(ticket)?.report?.state).toBe('blocked')
+  })
   it('starts an Assignment interrupted mid-work again with a note, and hands one that waits what waits for it', () => {
     const h = harness()
     const interrupted = accepted(h).ticketId!
@@ -715,10 +727,14 @@ describe('interrupted assignments', () => {
       expect.objectContaining({ state: 'pending' })])
     expect(ticket.inputs).toEqual([expect.objectContaining({ kind: 'text', text: expect.stringContaining('The host restarted') })])
     expect(ticket.undelivered).toEqual([ticket.inputs[0]!.id])
-    expect(h.executor.start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: interrupted }), ticket.assignments[1])
-    // A worker that waits keeps its Session and gets what waits for it.
-    expect(h.repo.tickets.get(waiting)!.assignments).toHaveLength(1)
-    expect(h.executor.deliver).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: waiting }), expect.objectContaining({ state: 'running' }))
+    expect(h.executor.start).toHaveBeenCalledWith(expect.objectContaining({ id: interrupted }), ticket.assignments[1])
+    // A worker whose turn ended without reporting restarts with an idle note, and gets what waits for it.
+    const waitingTicket = h.repo.tickets.get(waiting)!
+    expect(waitingTicket.assignments).toHaveLength(2)
+    expect(waitingTicket.assignments[0]).toMatchObject({ state: 'ended', endedReason: 'workerIdle' })
+    expect(waitingTicket.assignments[1]).toMatchObject({ state: 'pending' })
+    expect(waitingTicket.inputs.some(input => input.kind === 'text' && input.text.includes('orchestrator_report'))).toBe(true)
+    expect(h.executor.start).toHaveBeenCalledWith(expect.objectContaining({ id: waiting }), waitingTicket.assignments[1])
   })
   it('starts again a worker that reported but then got a person\'s message, which it was working on', () => {
     const h = harness()

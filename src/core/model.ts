@@ -216,6 +216,8 @@ export type AssignmentState = 'pending' | 'running' | 'ended'
 export type ReportState = 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'
 /** Binding between a ticket and one executor instance. */
 export interface Assignment {
+  /** Bounded worker 429 backoff. retryAt is a Unix timestamp in milliseconds, absent outside a wait. */
+  rateLimit?: { consecutive: number; total: number; retryAt?: number }
   id: string
   state: AssignmentState
   createdAt: string

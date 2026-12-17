@@ -19,6 +19,9 @@ export interface WorkerReport {
   answers?: string
 }
 const RECOVERY_NOTE = 'The host restarted during this ticket. Inspect the current worktree, git history and GitHub state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.'
+const IDLE_NOTE = 'Your previous turn ended without orchestrator_report. Finish the work and report with orchestrator_report, or carry out the next step that needs no human decision directly.'
+/** Consecutive idle restarts after which a ticket is marked blocked for a person instead of restarting again. */
+const IDLE_RESTART_LIMIT = 3
 
 /**
  * Assignments records what the Executor and its workers report about the Assignments that run tickets: one started, Inputs
@@ -77,8 +80,9 @@ export class Assignments extends EnginePart {
   }
   /**
    * Handles a running assignment interrupted by a host restart: restarts it with a recovery note unless its latest report is
-   * `waiting`, `ready`, `blocked`, or `failed` and no input was delivered after that report, in which case it keeps its
-   * session and flushes any waiting undelivered inputs.
+   * `ready`, `blocked`, or `failed` and no input was delivered after that report, in which case it keeps its session and
+   * flushes any waiting undelivered inputs. A `waiting` report with nothing delivered since means the worker's turn ended
+   * without reporting: it restarts with an idle note, up to `IDLE_RESTART_LIMIT` consecutive times, then reports `blocked`.
    */
   interrupted(ticketId: string, assignmentId: string): void {
     const ticket = this.running(ticketId, assignmentId)
@@ -86,7 +90,20 @@ export class Assignments extends EnginePart {
     if (!ticket || !running) return
     const report = running.report
     const busy = !!running.deliveredAt && !!report && running.deliveredAt >= report.at
-    const settled = !!report && ['waiting', 'ready', 'blocked', 'failed'].includes(report.state) && !busy
+    // A `waiting` report means the worker's turn ended without reporting: it restarts with an idle note, not kept waiting
+    // for a person. `restart` re-queues any untaken inputs, so a waiting message is not lost.
+    if (report?.state === 'waiting') {
+      let consecutive = 1
+      for (let i = ticket.assignments.length - 2; i >= 0; i--) {
+        if (ticket.assignments[i]!.endedReason !== 'workerIdle') break
+        consecutive++
+      }
+      if (consecutive >= IDLE_RESTART_LIMIT) {
+        this.report(ticketId, { state: 'blocked', summary: `Worker ended ${consecutive} turns in a row without reporting. Needs a person's direction.` })
+      } else this.tickets.restart(ticket, running, 'workerIdle', IDLE_NOTE)
+      return
+    }
+    const settled = !!report && ['ready', 'blocked', 'failed'].includes(report.state) && !busy
     if (!settled) this.tickets.restart(ticket, running, 'hostRestarted', RECOVERY_NOTE)
     else if (ticket.undelivered.length) this.options.executor.deliver(ticket, running)
   }
