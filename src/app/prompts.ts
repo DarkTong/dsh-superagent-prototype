@@ -3,8 +3,9 @@ import { z } from 'zod'
 import { UserError, key } from '../core/index.ts'
 import { policyVersion, type Settings, type SettingsOrigin } from '../policy.ts'
 import { masterPrompt, workerPrompt, sharedPrompt, guides, mainAdmissionPolicy, handoffPolicy, teamDefaults, sourceSkills, cliNotes } from './context.ts'
-import { bundledSkill, SKILL_SOURCES, type SkillSource } from './skill-files.ts'
+import { analysisReportSkill, bundledSkill, SKILL_SOURCES, type SkillSource } from './skill-files.ts'
 import { environmentLines, type Variable } from './execution-environment.ts'
+import { CRASH_RULE_ID, CRASH_SKILL_NAME, crashGuidance, crashInstruction } from './crash-distribution-config.ts'
 import { promptsNotice } from './notices.ts'
 import type { Sessions } from './sessions.ts'
 import type { Store } from './store.ts'
@@ -45,6 +46,41 @@ export interface PromptVersion { revision: number; previousRevision: number | nu
   /** Original unmigrated config preserved when differences cannot be compared across schema versions. */
   legacy?: { config: unknown } }
 export const defaultPrompts = (): PromptConfig => ({ ...teamDefaults, skills: {} })
+
+/** Replace a managed block in place. Older installers emitted a bare block or only its opening marker. */
+export function updatePromptBlock(original: string, name: string, body: string, legacy: readonly string[] = [body]): string {
+  const start = `<!-- ${name} -->`, end = `<!-- /${name} -->`
+  const lines = original.split(/\r?\n/)
+  const previous = legacy.map(text => text.split('\n'))
+  const result: string[] = []
+  let installed = false
+  const insert = () => {
+    if (!installed) result.push(start, body, end)
+    installed = true
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!
+    if (line === start) {
+      const last = lines.indexOf(end, i + 1)
+      const next = lines.indexOf(start, i + 1)
+      if (last >= 0 && (next < 0 || last < next)) {
+        insert()
+        i = last
+        continue
+      }
+      // An unterminated old marker grants no ownership over the rest of the prompt.
+      insert()
+      continue
+    }
+    const old = previous.find(block => block.length && block.every((entry, n) => lines[i + n] === entry))
+    if (old) {
+      insert()
+      i += old.length - 1
+    } else result.push(line)
+  }
+  insert()
+  return result.join('\n')
+}
 
 const ENVIRONMENT_HEADING = 'Execution environment (from this installation\'s settings; it takes precedence over any repository or account named elsewhere in these instructions; an empty value means that part is not configured here). The prepare command of a ticket directory reads the same variables:'
 const POLICY_HEAD = '## Policy\nPolicy version {version}; accept mode {mode}. The accept mode and the rules decide proactive candidates only: an explicit request is routed as dispatch says, in any mode and whatever the rules.'
@@ -97,7 +133,7 @@ export function environmentSection(config: PromptConfig, variables: Variable[] |
  */
 export function policySection(settings: Settings, config: PromptConfig = defaultPrompts()): { key: string; text: string } {
   const line = (text: string) => text.replace(/\s*\n\s*/g, ' ')
-  const rules = settings.policy.rules.filter(rule => rule.enabled).map(({ id, name, instruction }) => `- ${line(name)} (${id}): ${line(instruction)}`)
+  const rules = settings.policy.rules.filter(rule => rule.enabled).map(({ id, name, instruction }) => `- ${line(name)} (${id}): ${line(id === CRASH_RULE_ID ? crashInstruction(instruction) : instruction)}`)
   const part = rules.length ? 'runtime/policy' : 'runtime/policy/none'
   return { key: part, text: fill(builtIn(config, part), { version: policyVersion(settings), mode: settings.eval.mode, rules: rules.join('\n') }) }
 }
@@ -109,7 +145,7 @@ export function promptParts(config: PromptConfig, role: Role, environment?: stri
   // A built-in part names the key its text is overridden by, which for the handoff names the role.
   const fixed = (name: string, part = name) => ({ name, kind: 'fixed' as const, key: part, text: builtIn(config, part as PartKey) })
   const team = (name: TeamSection) => ({ name, kind: 'team' as const, heading: `## ${TEAM_HEADINGS[name]}`,
-    text: config[name] ? `## ${TEAM_HEADINGS[name]}\n${config[name]}` : '' })
+    text: config[name] ? `## ${TEAM_HEADINGS[name]}\n${name === 'delivery' ? crashGuidance(config[name]) : config[name]}` : '' })
   return [
     fixed('runtime/shared'), fixed(`runtime/${role}`),
     ...TEAM_SECTIONS.map(team),
@@ -124,7 +160,9 @@ export function composePrompt(config: PromptConfig, role: Role, environment?: st
   return promptParts(config, role, environment, policy).map(part => part.text).join('\n\n')
 }
 export function composeSkill(config: PromptConfig, name: string): string {
-  return bundledSkill(name) ? builtIn(config, skillPart(name as SkillSource)) : config.skills[name] ?? ''
+  if (name === CRASH_SKILL_NAME) return crashGuidance(config.skills[name] ?? '')
+  return bundledSkill(name) ? builtIn(config, skillPart(name as SkillSource))
+    : config.skills[name] ?? (name === 'analysis-report' ? analysisReportSkill.content : '')
 }
 
 /** An override whose built-in text changed since its `base`, with that text when kept, or whose part this version no longer has. */
@@ -153,7 +191,7 @@ export class Prompts {
    * by team skills. A Source whose account setup could not resolve has no skill, since it cannot act.
    */
   skills(config: PromptConfig): [string, string][] {
-    const names = new Set([...SKILL_SOURCES.filter(name => this.sourceOn(name)), ...Object.keys(config.skills)])
+    const names = new Set([...SKILL_SOURCES.filter(name => this.sourceOn(name)), 'analysis-report', ...Object.keys(config.skills)])
     return [...names].map(name => [name, composeSkill(config, name)])
   }
   current(): PromptVersion {

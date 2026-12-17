@@ -8,10 +8,13 @@ import type { SourceContext } from '../../sources/host.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
 import { reportRelay, threadFollowedNotice } from '../notices.ts'
+import { reportAccount } from '../report-drive.ts'
+import { AnalysisSchema, analysisDelivery, crashParagraphReview } from '../analysis-report.ts'
 import type { Sessions } from '../sessions.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
 export interface ExecutorToolsHost {
+  readonly stateDir: string
   readonly engine: Pick<EngineForExecutor, 'report' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
   readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic'>
   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
@@ -25,6 +28,7 @@ export interface ExecutorToolsHost {
 
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
   const ticketId = ticket.id
+  const reviewCrash = crashParagraphReview()
   return [
     readTool('Read ticket context. Follow next_offset and next_resource.',
       true, (resource, offset, limit, signal) => readResource(host.resources, resource, offset, limit, ticketId, signal)),
@@ -80,6 +84,8 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       schema: z.object({
         state: z.enum(['progress', 'ready', 'blocked', 'failed', 'dropped']),
         summary: z.string().min(1),
+        analysis: AnalysisSchema.optional().describe(`Ready reports need four short lines (~60 Chinese characters). ${IM_WORDS} words including the link. `
+          + 'Shorten IM or correct the same document and retry. Keep internal details in summary.'),
         human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
         question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
         pr_number: z.number().int().positive().nullish().describe('A GitHub ticket\'s PR: its source PR, or one by the agent account from a branch named after this ticket (DSH_SUPERAGENT_NAME).'),
@@ -89,6 +95,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (its merge request or PR was closed, or work finished); do not resume it')
+        if (args.analysis && args.state !== 'ready') throw new Error('Only a ready report can deliver analysis')
         // A ticket names the object its own Source binds; the other Source's field is refused rather than silently ignored.
         const gongfeng = sourceOf(current) === 'gongfeng'
         if (gongfeng && args.pr_number != null) throw new Error('This ticket follows a 工蜂 merge request: report merge_request, not pr_number')
@@ -96,11 +103,25 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         const merge = args.merge_request != null ? await readMerge(host.gongfeng, gongfengProject(host.gongfeng, current), args.merge_request, signal) : undefined
         if (args.merge_request != null && !merge) throw new Error(`Cannot verify 工蜂 merge request !${args.merge_request} in the ticket's project`)
         const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : undefined
-        // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
+        const checkCurrent = () => {
+          signal.throwIfAborted()
+          const latest = host.store.tickets.get(ticketId)
+          if (!latest || !liveTicket(latest) || latest.assignments.at(-1)?.state === 'ended'
+            || latest.assignments.at(-1)?.id !== current.assignments.at(-1)?.id) {
+            throw new Error('Ticket or assignment changed during report verification')
+          }
+        }
+        const delivery = args.state === 'ready' ? await analysisDelivery(current, host.stateDir, args.analysis, {
+          crash: reviewCrash, feishu: () => host.resources.commands.withSignal(signal),
+          account: () => reportAccount(host.resources.store.settings()), checkCurrent,
+        }) : undefined
+        if (delivery) checkCurrent()
+        // Claim the object, record the report, and queue the relay atomically so a rejected claim or invalid report leaves no partial state.
         return host.store.atomic(() => {
           const refused = pull ? claimPull(host.github, ticketId, pull) : merge ? claimMerge(host.gongfeng, ticketId, merge) : undefined
           if (refused) throw new Error(refused)
-          const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
+          const report = { state: args.state, summary: args.summary, ...(delivery ? { delivery } : {}),
+            ...(args.human_action !== undefined ? { question: args.human_action } : {}),
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
           const updated = host.engine.report(ticketId, report)

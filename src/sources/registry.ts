@@ -1,5 +1,5 @@
 /** Registry of installed Source kinds, their configured instances, and the Engine's SourceScope implementation. */
-import type { ChannelRef, OutboundMessage, ScopeResult, SourceScope, Trigger } from '../core/index.ts'
+import type { ChannelRef, OutboundMessage, ScopeResult, SourceScope, Ticket, Trigger } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import { HealthBoard, type HealthEntry } from '../infra/health.ts'
 import { AdmissionTableSchema, type Settings } from '../policy.ts'
@@ -77,6 +77,15 @@ export class SourceRegistry implements SourceScope {
     if (!kind) return false
     const instance = this.resolve(kind, settings.sources[channel.source])
     return instance.enabled && (kind.channel?.allowed?.(channel.address, instance.config) ?? true)
+  }
+  /** Selects a result's private destination only from its immutable rule basis; ordinary replies keep the source channel. */
+  resultChannel(ticket: Ticket, settings = this.settings()): ChannelRef | null | undefined {
+    const source = ticket.mandate.basis.source
+    const kind = source ? this.kinds.get(source) : undefined
+    if (!kind?.resultChannel) return undefined
+    const instance = this.resolve(kind, settings.sources[kind.kind])
+    const route = kind.resultChannel(ticket.mandate, instance.config)
+    return !instance.enabled && route !== undefined ? null : route
   }
   /** Environment variable declarations for every installed kind, whether enabled or disabled. */
   declarations(): { kind: string; variables: readonly VariableSpec[] }[] {

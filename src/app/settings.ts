@@ -164,7 +164,25 @@ export class Settings {
       catch (error) { throw new UserError('modelUnavailable', { block, error: error instanceof Error ? error.message : String(error) }) }
     }
     rules.guard?.(current, candidate, origin)
-    if (setupChanged(current, candidate)) await this.host.setup.checkAccounts(block, candidate)
+    const bot = setupChanged(current, candidate) ? await this.host.setup.checkAccounts(block, candidate) : undefined
+    if (block === 'source:feishu' && candidate.sources.feishu?.enabled) {
+      // Direct delivery uses open_id. Checking a configuration must never send a probe message.
+      const config = candidate.sources.feishu.config as import('../sources/feishu.ts').FeishuConfig
+      const roster = new Map<string, Set<string>>()
+      const syncSource = Object.create(this.host.sourceHost) as SourceHost
+      syncSource.context = kind => {
+        const ctx = this.host.sourceHost.context(kind)
+        return bot ? { ...ctx, commands: ctx.commands.withFeishu(bot) } : ctx
+      }
+      for (const { chatId, userId } of config.privateReports) {
+        if (!config.cli) throw new Error('Private reports require a configured Feishu bot')
+        if (!roster.has(chatId)) {
+          const part = await sources.kind(id)!.policy!.sync!.run(syncSource, { allowed: [], syncChat: chatId, bots: [] }, this.host.lifetime)
+          roster.set(chatId, new Set(part.allowed.map(user => user.id)))
+        }
+        if (!roster.get(chatId)!.has(userId)) throw new Error('Private report recipient is not a member of the source chat under this bot')
+      }
+    }
     if (stale()) throw new SettingsConflict('Settings changed during the checks. Reload before saving.')
     // Re-read current settings after async checks in case unrelated blocks were saved concurrently.
     const old = store.settings()

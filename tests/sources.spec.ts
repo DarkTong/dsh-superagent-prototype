@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Engine, MemoryRepositories, key, type Assessor, type Executor, type Thread, type Ticket, type Trigger } from '../src/core/index.ts'
 import { backfillChat, consumerRetry, feishuKind, feishuTriggerId, feishuRef, feishuTime, feishuTrigger, historyEvent }
   from '../src/sources/feishu.ts'
+import { sendFeishu } from '../src/sources/feishu-channel.ts'
 import { KV } from '../src/kv.ts'
 import { apply as applyFeishu, pollThreads as pollFeishuThreads } from '../src/sources/feishu.ts'
 import { runFeishu } from '../src/sources/feishu-loops.ts'
@@ -90,6 +91,27 @@ function github(h: ReturnType<typeof host>, routes: Record<string, unknown>): st
 }
 const bare = (reads: string[]) => reads.map(path => path.split('?')[0])
 describe('feishu source', () => {
+  it('sends a matching rule result privately, without redirecting explicit questions or other tickets', async () => {
+    const config = feishuKind.schema.parse({ privateReports: [{ chatId: 'oc_team', userId: 'ou_target', ruleIds: ['crash-report'] }] })
+    const mandate = { strength: 'inferred' as const, policyVersion: '', actor: { source: 'feishu', id: MEMBER }, scope: '',
+      basis: { via: 'admission' as const, cell: 'listedUnaddressed' as const, source: 'feishu' as const, scope: { chatId: 'oc_team' }, rules: ['crash-report'] } }
+    expect(feishuKind.resultChannel!(mandate, config)).toMatchObject({ address: { userId: 'ou_target', direct: 'true' } })
+    expect(feishuKind.resultChannel!({ ...mandate, strength: 'explicit' }, config)).toBeUndefined()
+    expect(feishuKind.resultChannel!({ ...mandate, basis: { ...mandate.basis, scope: { chatId: 'oc_other' } } }, config)).toBeUndefined()
+    const multiple = { ...mandate, basis: { ...mandate.basis, rules: ['crash-report', 'other'] } }
+    expect(feishuKind.resultChannel!(multiple, config)?.address.userId).toBe('ou_target')
+    const fromPanel = feishuKind.schema.parse({ privateReports: [{ chatId: 'oc_team', userId: 'ou_target', ruleIds: 'crash-report, other' }] })
+    const queued = feishuKind.resultChannel!(multiple, fromPanel)!
+    expect(queued.address.userId).toBe('ou_target')
+    expect(feishuKind.channel!.allowed!(queued.address, fromPanel)).toBe(true)
+    fromPanel.privateReports.push({ chatId: 'oc_team', userId: 'ou_another', ruleIds: ['other'] })
+    expect(feishuKind.channel!.allowed!(queued.address, fromPanel)).toBe(false)
+    expect(feishuKind.resultChannel!(multiple, fromPanel)).toBeNull()
+    expect(feishuKind.resultChannel!({ ...mandate, basis: { ...mandate.basis, rules: ['stability-crash-distribution', 'other'] } }, config)).toBeNull()
+    const lark = vi.fn(async () => ({}))
+    await sendFeishu({ commands: { lark } as never }, { id: 'report-1', channel: feishuKind.resultChannel!(mandate, config)!, text: 'Crash report', kind: 'reply' })
+    expect(lark).toHaveBeenCalledWith(['im', '+messages-send', '--user-id', 'ou_target', '--markdown', 'Crash report', '--idempotency-key', 'report-1'])
+  })
   it('registers its kind without a bot, and names on its health what setup still needs', async () => {
     const run = async (overrides: Partial<SourceContextDeps>) => {
       // The fixture's registry already holds the kind; this one starts empty so the plugin's registration shows.

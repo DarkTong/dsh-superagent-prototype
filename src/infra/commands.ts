@@ -2,6 +2,7 @@
 import { execFile } from 'node:child_process'
 import { basename } from 'node:path'
 import { promisify } from 'node:util'
+import { pipeline } from 'node:stream/promises'
 import { z } from 'zod'
 import type { Deployment } from '../deployment.ts'
 import { launchable } from './platform.ts'
@@ -65,15 +66,27 @@ export class Commands {
   constructor(private readonly resolved: () => Deployment, private readonly environment: Record<string, string | undefined>, private readonly signal: AbortSignal) {}
   get deployment(): Deployment { return this.resolved() }
   get repository(): string { return this.deployment.repository }
+  /** Check a candidate bot's roster before switching the running deployment. */
+  withFeishu(feishu: NonNullable<Deployment['feishu']>): Commands {
+    return new Commands(() => ({ ...this.deployment, feishu }), this.environment, this.signal)
+  }
   withSignal(signal?: AbortSignal): Commands { return signal ? new Commands(this.resolved, this.environment, AbortSignal.any([this.signal, signal])) : this }
-  async run(program: string, args: string[], cwd?: string): Promise<string> {
+  async run(program: string, args: string[], cwd?: string, stdin?: string): Promise<string> {
     try {
       // A `.cmd` wrapper is followed to the command it forwards to, so a JSON argument keeps its quotes. `windowsHide`
       // keeps any shell's console off screen (execFile defaults it to true, stated here so it survives a default change).
       const target = launchable(program, args)
-      const { stdout } = await exec(target.program, target.args, { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, windowsHide: true,
+      const child = exec(target.program, target.args, { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, windowsHide: true,
         env: { ...process.env, ...target.env, ...this.environment, GH_PROMPT_DISABLED: '1', LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
-      return stdout
+      // Stream report bodies without exposing them in process arguments or hitting Windows command-line limits.
+      if (stdin === undefined) return (await child).stdout
+      const input = child.child.stdin
+      if (!input) {
+        await child
+        throw new Error('Cannot open command input')
+      }
+      const [result] = await Promise.all([child, pipeline([stdin], input)])
+      return result.stdout
     } catch (error) { throw commandError(error, program) }
   }
   /** Runs the agent's GitHub CLI and parses its JSON output; callers should prefer `api`, which is restricted to the configured repository and validates output. */
@@ -104,10 +117,11 @@ export class Commands {
    * Runs the Feishu bot's `lark-cli` and returns the JSON `data` payload.
    * @throws CliError with Feishu's error code on failure (rewriting 232011 when the bot is not in the chat).
    */
-  async lark<T>(args: string[], cwd?: string): Promise<T> {
+  async lark<T>(args: string[], cwd?: string, stdin?: string): Promise<T> {
     const bot = this.deployment.feishu
     if (!bot) throw new Error('The Feishu Source has no working bot CLI')
-    const output = await this.run(bot.cli, [...args, '--as', 'bot', '--format', 'json'], cwd)
+    const argv = [...args, '--as', 'bot', '--format', 'json']
+    const output = await (stdin === undefined ? this.run(bot.cli, argv, cwd) : this.run(bot.cli, argv, cwd, stdin))
       .catch((error: unknown) => { throw membership(error) })
     const result = JSON.parse(output) as { ok: boolean; data: T; error?: { code?: number; message?: string } }
     const code = result.error?.code

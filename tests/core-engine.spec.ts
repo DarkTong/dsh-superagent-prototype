@@ -9,10 +9,11 @@ function trigger(id: string, overrides: Partial<Trigger> = {}): Trigger {
   return { id, source: 'chat', threads: [{ source: 'chat', id: 't1' }], actor: member, human: true, at: `2026-09-23T00:00:${id.padStart(2, '0')}Z`, text: `message ${id}`, channel: { source: 'chat', thread: 't1', address: { message: id } }, meta: {}, ...overrides }
 }
 interface Hooks {
+  resultChannel?: EngineOptions['resultChannel']
   emit?: (event: { type: string; data: Record<string, unknown> }) => void
   prepareTicket?: EngineOptions['prepareTicket']
 }
-function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket }: Hooks = {}) {
+function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket, resultChannel }: Hooks = {}) {
   const repo = new MemoryRepositories()
   const outbox: OutboundMessage[] = []
   const withdrawn: string[] = []
@@ -41,6 +42,7 @@ function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket }:
     withdraw: id => { withdrawn.push(id) },
   }
   const engine = new Engine({ repo, scope, policy: () => policy, assessor, executor, outbox: queued,
+    ...resultChannel ? { resultChannel } : {},
     ...emit ? { emit } : {}, ...prepareTicket ? { prepareTicket } : {}, now: () => new Date(Date.UTC(2026, 8, 23, 0, 0, clock)).toISOString() })
   /** Simulate the executor starting queued assignments (unless `launch` is false) and delivering pending ticket inputs. */
   function settle({ launch = true } = {}) {
@@ -72,6 +74,31 @@ function accepted(h: ReturnType<typeof harness>, id = '1', thread = 't1') {
 }
 
 describe('intake', () => {
+  it('keeps a private ticket silent even if the route disappears and delivers only the checked text once', () => {
+    const channel = { source: 'chat', thread: 'private', address: { userId: 'recipient' } }
+    let enabled = true
+    const h = harness({}, { resultChannel: () => enabled ? channel : undefined })
+    const ticketId = accepted(h).ticketId!
+    enabled = false
+    expect(() => h.engine.reply({ purpose: 'acknowledgement', triggerId: '1', ticketId, text: 'working' })).toThrow()
+    h.engine.report(ticketId, { state: 'ready', summary: 'internal', delivery: 'short answer with link' })
+    const reply = { purpose: 'result' as const, ticketId, text: 'wrong text' }
+    expect(() => h.engine.reply(reply)).toThrow()
+    expect(h.outbox).toEqual([])
+    enabled = true
+    h.engine.reply(reply)
+    expect(h.engine.reply({ ...reply, text: 'another rewrite' }).reused).toBe(true)
+    expect(h.outbox).toMatchObject([{ channel, text: 'short answer with link' }])
+  })
+  it('keeps the verified report text when the worker explicitly answers a question', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    const delivery = '结论待复核。\nhttps://example.feishu.cn/docx/report'
+    h.engine.report(ticketId, { state: 'ready', summary: 'internal', delivery, answers: '1' })
+    h.engine.reply({ purpose: 'answer', ticketId, triggerId: '1', text: 'report.md' })
+    expect(h.outbox.at(-1)?.text).toBe(delivery)
+    expect(h.engine.reply({ purpose: 'result', ticketId, text: 'copy' }).reused).toBe(true)
+  })
   it('stores a trigger once and records source filtering', () => {
     const h = harness()
     expect(h.engine.receive(trigger('1'))).toBe('stored')

@@ -43,7 +43,7 @@ Shutdown cancels turns, waits for passes, effects and agents, restores the proce
 
 ### Engine
 
-`Engine` (`src/core/engine.ts`) is the only writer of Triggers, Threads, Decisions, Tickets and Assignments. It receives these ports from `src/core/ports.ts`: `Repositories`, a current-Policy getter, `SourceScope`, `Assessor`, `Executor` and `Outbox`. Optional dependencies are `prepareTicket`, `now` and `emit`.
+`Engine` (`src/core/engine.ts`) is the only writer of Triggers, Threads, Decisions, Tickets and Assignments. It receives these ports from `src/core/ports.ts`: `Repositories`, a current-Policy getter, `SourceScope`, `Assessor`, `Executor` and `Outbox`. Optional dependencies are `prepareTicket`, a rule-scoped `resultChannel`, `now` and `emit`.
 
 All Engine methods are synchronous. Each command changes its aggregates in one transaction. `evaluateDue` uses a separate transaction for each Eval or Ticket it changes. Ports enqueue external work inside the transaction; adapters perform it after commit. Invalid requests throw `UserError`.
 
@@ -186,7 +186,7 @@ Sources extend the host through `SourceKind`, defined in `src/sources/kind.ts`. 
 
 `SourceRegistry` (`registry.ts`) owns registered kinds and stored instances, and implements the Engine's `SourceScope`. Registration claims health entries on `HealthBoard`; duplicate claims and reserved `sync:` names are refused. A SourceContext writes only through its registration's claimed entries, so reports after unregistration do nothing.
 
-Registry configuration methods include `kind`, `instances`, `instance`, `validate`, `validatePolicy`, `policyPart`, `channelAllowed`, `declarations`, `environments`, `find` and `scope`. `find` asks each kind that supports search.
+Registry configuration methods include `kind`, `instances`, `instance`, `validate`, `validatePolicy`, `policyPart`, `channelAllowed`, `resultChannel`, `declarations`, `environments`, `find` and `scope`. `find` asks each kind that supports search.
 
 Generic code accesses Source behavior through the registry. `send(message, commands)` calls the kind's Channel and returns `sent`, `gone` or `waiting` if the kind is not installed. `link` resolves its Channel link. `threadContext` pairs a kind's reader with its configuration, or returns nothing when the kind has no reader. Invalid stored configuration disables the instance.
 
@@ -327,6 +327,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/settings.ts` | Settings |
 | `src/app/settings-history.ts` | `policyHistory`: each saved settings revision with what it changed from the one before |
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, and `promptParts`, the order of a role's prompt sections |
+| `src/app/autorun-avgfps-config.ts` | The autorun card rule, its receiving scope and its analysis/report prompt requirements |
+| `src/app/analysis-report.ts` | Checks the short answer and reviews autorun reports for visible emphasis and dense prose before archiving or relaying. Authors choose the title, section order and layout |
+| `src/app/ue5-oom-config.ts` | The UE5 OOM triage rule, skill and prompt requirements |
+| `src/app/crash-distribution-config.ts` | The silent Crash-distribution rule, analysis skill and private-report routing requirements |
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
 | `src/app/sessions.ts` | Sessions |
@@ -338,6 +342,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/source-context.ts` | `sourceContextOf`: each Source kind's `SourceContext` |
 | `src/app/links.ts` | `sourceLink`, the page of a Trigger's message, and `candidateCard` |
 | `src/app/cards.ts` | Compact cards of Triggers, Tickets, Threads and Decisions for models, the closed set of ticket card states `TICKET_STATES`, and `textPage` |
+| `src/app/report-drive.ts` | Resolves the Feishu report category by rule, verifies membership and content, and reconciles draft publication after a retry |
 | `src/app/resources.ts` | `RESOURCES` and `readResource`: what `orchestrator_read` reads, for each role |
 | `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
 | `src/app/tools/main.ts` | The main Session's tools |
@@ -372,7 +377,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/feishu.ts` | The Feishu kind and plugin entry, exported as `./feishu-watch` |
 | `src/sources/feishu-trigger.ts` | Feishu messages as Triggers, by one rule for live events, history pages and topic pages |
 | `src/sources/feishu-loops.ts` | The Feishu loops: the event consumer, history recovery, chat names and polling of subscribed topics |
-| `src/sources/feishu-channel.ts` | The Feishu Channel: topic replies, `sent` or `gone` |
+| `src/sources/feishu-channel.ts` | The Feishu Channel: topic replies and rule-scoped private result messages, `sent` or `gone` |
 | `src/sources/feishu-read.ts` | The `feishu/` reads of a Trigger's message, its root, parent and topic, and `feishuThreadContext`, which gives them to assessments with their images |
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
 | `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
@@ -425,6 +430,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
 | `tests/background.spec.ts` | Waiting for a worker's shell jobs and subagents: an end that woke it, and a host that stops |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
+| `tests/autorun-avgfps-config.spec.ts` | The autorun average-FPS rule, chat reception and idempotent prompt setup |
+| `tests/ue5-oom-config.spec.ts` | The UE5 OOM triage configuration and its preservation of existing settings |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
 | `tests/passes.spec.ts` | Passes: one at a time, the ones asked for during a pass run as one after it, and the runtime health a failed pass reports |
 | `tests/outbox.spec.ts` | The Outbox on a running Runtime: messages wait while processing is paused or their Source is not installed |
@@ -436,6 +443,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/rate-limit.spec.ts` | Worker cooldowns, provider vetoes, restart recovery, slot release and retry limits |
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
+| `tests/report-drive.spec.ts` | Feishu folder selection, report readback, retries, private drafts, prompt compatibility and CLI input |
 | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
 | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |
 | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |
@@ -541,7 +549,7 @@ Each Executor has six application tools:
 
 A hand-back returns `queued: false` if another Ticket still owns the message, or this Ticket never owned it. For example, a bot message went to Eval independently.
 
-The worker preset is defined in `cordis.patch.yml` and selected through `WORKER_PRESET`. `WORK_TOOLS` in `src/app/sessions.ts` retains available file, search, shell, job, web, skill, todo and subagent tools. Workers do not receive tools for asking or presenting to a person, changing the profile, scheduling work outside worker slots, starting or messaging other Sessions, or editing external documents. Tool calls are refused after the Ticket ends.
+The worker preset is defined in `cordis.patch.yml` and selected through `WORKER_PRESET`. `WORK_TOOLS` in `src/app/sessions.ts` retains available file, search, shell, job, web, skill, todo and subagent tools; it also retains the performance service MCP read tools, excluding both of its write tools, `rerun_frame_analysis` and `submit_share_trace_analysis`. Workers do not receive tools for asking or presenting to a person, changing the profile, scheduling work outside worker slots, starting or messaging other Sessions, or editing external documents. Tool calls are refused after the Ticket ends.
 
 ### Result shapes and assessment context
 
@@ -560,6 +568,19 @@ Settings and prompt saves return the saved configuration. Policy sync returns th
 Ticket cards use the closed `TICKET_STATES` set from `src/app/cards.ts`: an open stage such as `person/review` or `working/queued`, or an ended outcome. Acknowledgements are limited to 100 words whether submitted through accept, assessment or `orchestrator_ack`.
 
 ### Read resources
+
+The public examples use demo Feishu IDs, a sample leak rule ID and an invalid performance service URL. Before enabling the report jobs, configure the authorized chat, sender, bot and recipient IDs from your Feishu tenant in a private deployment copy of the two report configurations. Match the leak rule in `src/app/report-drive.ts` to your policy and set the performance service endpoint in the private profile. Keep deployment values out of public commits.
+
+For Feishu analysis, the host resolves the bot's own Drive root and looks for one directly owned folder per category immediately below it. Provision the four folders in the bot's Drive before enabling reports. The host ignores legacy `sources.feishu.config.reportFolder` values. Missing, duplicate, misplaced, inaccessible or differently owned folders block delivery. The host never writes documents at the root or falls back to a personal folder.
+
+| Feishu rule | Folder |
+| --- | --- |
+| Silent stability distribution | Crash 分布 |
+| Autorun and average FPS regression | 帧率回退分析 |
+| Gauntlet memory leak runs | 内存泄漏分析 |
+| Other structured Feishu analysis | 其他分析 |
+
+The worker reads `report-folder` for a native document and passes the returned `parent_token` to `docs +create --parent-token`. Autorun requires this native workflow and the target trace pair. The host checks the submitted document against the assigned folder, reads the full text and retains a private Markdown backup. For Crash the worker submits `crash-distribution-report.md` without a URL. Other non-autorun analyses can submit `analysis-report.md`. The host uses the ticket and revision to reconcile retries, streams the body to the bot and checks the new document in its assigned folder. Only the short analysis and verified link reach the reply channel. Folder selection grants no reader permissions. Crash delivery stays private. Existing documents are never moved by this workflow.
 
 `RESOURCES` in `src/app/resources.ts` defines the resources and generates the tool's `resource` description.
 

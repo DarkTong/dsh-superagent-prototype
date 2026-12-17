@@ -224,7 +224,7 @@ export interface Assignment {
   startedAt?: string
   endedAt?: string
   endedReason?: string
-  report?: { state: ReportState; summary: string; at: string }
+  report?: { state: ReportState; summary: string; at: string; delivery?: string; deliveryAnswerTo?: string }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
   /**
@@ -281,6 +281,8 @@ export interface Ticket {
   title: string
   decisionId: string
   mandate: Mandate
+  /** A private result must never fall back to the source conversation, even after a settings change. */
+  privateResult?: boolean
   /** The Channels of the messages it was accepted from, which its replies go to. */
   channels: ChannelRef[]
   /** When, by whom, and how the ticket ended, with a person's or the host's reason beyond the outcome; an open ticket has none. */

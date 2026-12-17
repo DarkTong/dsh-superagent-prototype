@@ -13,6 +13,8 @@ export interface EngineOptions {
   executor: Executor
   outbox: Outbox
   prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
+  /** Undefined means ordinary delivery. Null means private delivery is required but cannot be resolved. */
+  resultChannel?: (ticket: Ticket) => import('./model.ts').ChannelRef | null | undefined
   now?: () => string
   emit?: (event: DomainEvent) => void
 }

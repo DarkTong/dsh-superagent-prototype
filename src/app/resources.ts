@@ -1,5 +1,6 @@
 /** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
 import type { SessionId, SessionEvent } from '@deepseek-ai/dsh-session'
+import { reportAccount, reportFolder } from './report-drive.ts'
 import { modelCatalog } from './role-models.ts'
 import { UserError, key, latestReport, reached, runningAssignment, threadKey, type Ticket, type Trigger } from '../core/index.ts'
 import { batchOf, inputMessage, triggerMessage, workerSessionId } from '../executor/dsh.ts'
@@ -24,6 +25,7 @@ import type { TextCache } from './cache.ts'
 
 /** Resource descriptors exposed via orchestrator_read, marking which resources worker sessions may also read for their own ticket. */
 export const RESOURCES: readonly { name: string; holds: string; executor?: true }[] = [
+  { name: 'report-folder', holds: 'worker’s Feishu category and parent_token', executor: true },
   { name: 'tickets', holds: 'ticket cards, newest first; a card\'s state is person/review after a ready report, person/blocked or person/failed after those reports, person/answer with a question, person/delivery when an input could not reach the worker, working or working/queued while it works, idle once the worker ended its turn without a report, else how the ticket ended' },
   { name: 'triggers', holds: 'trigger cards with where each went, newest first' },
   { name: 'threads', holds: 'subscribed threads, newest activity first, with their labels, tickets, current assessment and polling errors' },
@@ -148,6 +150,12 @@ async function transcript(host: ResourceHost, ticketId: string) {
 }
 
 const ROUTES: readonly Route[] = [
+  ['report-folder', ({ host, ticketId, signal }) => {
+    const ticket = ticketId ? host.store.tickets.get(ticketId) : undefined
+    if (!ticket || ticket.ended || ticket.mandate.actor.source !== 'feishu') throw new Error('Expected a live Feishu worker ticket')
+    reportAccount(host.store.settings())
+    return reportFolder(host.commands.withSignal(signal), ticket)
+  }],
   ['tickets', read => {
     const host = main(read), tickets = host.store.tickets.list()
     const card = (ticket: Ticket) => ({ ...ticketCard(ticket), ...host.sessions.modelRetry(runningAssignment(ticket) && workerSessionId(ticket.id)) })
@@ -332,7 +340,10 @@ const ROUTES: readonly Route[] = [
       body = report.summary
     } else if (part !== undefined) throw new Error('Unknown context resource')
     else if (section === 'assignment') body = ticket.execution?.assignment ?? ''
-    else if (section === 'result') body = latestReport(ticket)?.summary ?? ''
+    else if (section === 'result') {
+      const report = latestReport(ticket)
+      body = report?.delivery ? `${report.delivery}\n\nInternal analysis\n${report.summary}` : report?.summary ?? ''
+    }
     else if (section === 'transcript') {
       body = (await transcript(host, id)).flatMap((event, index) => {
         const entry = transcriptEntry(event)

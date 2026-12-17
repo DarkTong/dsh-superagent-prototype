@@ -48,6 +48,7 @@ export class Replies extends EnginePart {
   private acknowledge(request: Extract<ReplyRequest, { purpose: 'acknowledgement' }>): Reply {
     const ticket = this.require(request.ticketId)
     if (!liveTicket(ticket)) throw new UserError('ackEnded')
+    if (ticket.privateResult || this.options.resultChannel?.(ticket) !== undefined) throw new UserError('ackNoChannel')
     const trigger = this.repo.triggers.get(request.triggerId)
     if (!trigger) throw new UserError('unknownTrigger')
     // Context-only threads are read-only and cannot receive acknowledgements.
@@ -76,14 +77,21 @@ export class Replies extends EnginePart {
     // Attention replies must match the ticket's currently open question text.
     if (request.purpose === 'attention' && (!attention || attention.question !== request.question)) throw new UserError('notAttention')
     if (request.purpose === 'answer' && !trigger?.human) throw new UserError('notQuestion')
-    const id = attention ? key('attention-reply', attention.id) : key('reply', trigger?.id ?? ticket?.id ?? '', request.text)
+    const report = ticket && latestAssignment(ticket)?.report
+    const checkedAnswer = request.purpose === 'answer' && trigger && report?.deliveryAnswerTo === trigger.id
+    const delivery = request.purpose === 'result' || checkedAnswer ? report?.delivery : undefined
+    const text = delivery ?? request.text
+    const id = attention ? key('attention-reply', attention.id) : key('reply', delivery ? ticket!.id : trigger?.id ?? ticket?.id ?? '', text)
     const existing = this.options.outbox.status(id)
     const ready = !ticket || !trigger || ticket.answers?.includes(trigger.id)
     if (request.purpose === 'answer' && !ready && !existing) throw new UserError('noAnswer')
     const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : undefined
-    const channel = request.purpose === 'answer' ? trigger!.channel : asker?.channel ?? (ticket ? this.sourceChannel(ticket) : undefined)
+    const route = ticket && this.options.resultChannel?.(ticket)
+    const privateOnly = ticket?.privateResult || route !== undefined
+    const channel = privateOnly ? (request.purpose === 'answer' ? undefined : route)
+      : request.purpose === 'answer' ? trigger!.channel : asker?.channel ?? (ticket ? this.sourceChannel(ticket) : undefined)
     if (!channel) throw new UserError('noChannel')
-    this.options.outbox.send({ id, channel, text: request.text, kind: 'reply', ...ticket ? { ticketId: ticket.id } : {} })
+    this.options.outbox.send({ id, channel, text, kind: 'reply', ...ticket ? { ticketId: ticket.id } : {} })
     if (request.purpose === 'answer' && ticket && trigger && ticket.answers?.includes(trigger.id)) {
       ticket.answers = ticket.answers.filter(item => item !== trigger.id)
       this.repo.tickets.save(ticket)
@@ -91,5 +99,7 @@ export class Replies extends EnginePart {
     return { id, status: this.options.outbox.status(id) ?? 'pending', reused: existing !== undefined }
   }
   /** The conversation a ticket started in: its origin Trigger's Channel, else its first Channel. */
-  private sourceChannel(ticket: Ticket): ChannelRef | undefined { return this.source(ticket)?.channel ?? ticket.channels[0] }
+  private sourceChannel(ticket: Ticket): ChannelRef | undefined {
+    return this.source(ticket)?.channel ?? ticket.channels[0]
+  }
 }

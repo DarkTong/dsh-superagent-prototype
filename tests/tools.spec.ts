@@ -1,12 +1,19 @@
 /** Session tool registration, role-scoped resource reads, and routing/settings tool contracts. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { AUTORUN_RULE_ID } from '../src/app/autorun-avgfps-config.ts'
+import { CRASH_RULE_ID } from '../src/app/crash-distribution-config.ts'
+import { fakeDrive } from './fixtures/report-drive.ts'
+import { crashParagraphReview } from '../src/app/analysis-report.ts'
+import { executorTools, type ExecutorToolsHost } from '../src/app/tools/executor.ts'
 import { TICKET_STATES } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
 import { UserError } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { RESOURCES } from '../src/app/resources.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
-import { IM_WORDS, NOTE_WORDS } from '../src/infra/text.ts'
+import { IM_WORDS, NOTE_WORDS, wordCount } from '../src/infra/text.ts'
 import { CHAT, feishu, startRuntime, type Host } from './fixtures/host.ts'
 
 let h: Host
@@ -42,7 +49,7 @@ it('reads the lists, a ticket, a decision, the settings, the prompts and the mod
   }
   expect(JSON.parse((await read('settings/policy') as { text: string }).text).value.sources.feishu.allowed).toEqual([{ id: 'ou_alice', name: 'Alice' }])
   await expect(read('settings/source:retired')).rejects.toThrow('Unknown settings block')
-  const skills = { built_in: ['dsh-superagent-feishu', 'dsh-superagent-github'], team: [] }
+  const skills = { built_in: ['dsh-superagent-feishu', 'dsh-superagent-github', 'dsh-superagent-analysis-report'], team: [] }
   expect(await read('prompts')).toMatchObject({ revision: 0, read: 'prompts/0', skills, items: [expect.objectContaining({ revision: 0 })], next_offset: null })
   const models = [{ id: 'm1', name: 'One' }, { id: 'm2', name: 'Two' }]
   const catalog = { default: { provider: 'p', model: 'm1' }, groups: [{ id: 'p', name: 'Provider', models }], failures: [] }
@@ -377,6 +384,199 @@ it('reads a trigger once with the message it replies to and the messages around 
 })
 
 const relaysOf = (kind: string) => h.relays(h.runtime.masterId).filter(item => item.kind === kind)
+
+const shortAnswer = { conclusion: '尚不能归因。', impact: '仅影响当前场景。', evidence: '样本量不足。', next_action: '先核对采集记录。' }
+it('requires the target traces and a report link before delivering a short autorun answer', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 看帧率'))
+  ticket.mandate.strength = 'inferred'
+  ticket.mandate.basis.rules = [AUTORUN_RULE_ID]
+  h.runtime.store.tickets.save(ticket)
+  const report = (analysis?: unknown) => h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'internal', analysis })
+  const report_url = 'https://example.feishu.cn/docx/example'
+  await expect(report()).rejects.toThrow('needs analysis')
+  await expect(report({ ...shortAnswer, trace_basis: 'other_batch', report_url })).rejects.toThrow('target traces')
+  await expect(report({ ...shortAnswer, trace_basis: 'target_pair' })).rejects.toThrow('report_url')
+  const complete = { ...shortAnswer, trace_basis: 'target_pair', report_url }
+  await expect(report({ ...complete, report_url: 'https://example.feishu.cn.example.com/docx/bad' })).rejects.toThrow('Feishu')
+  await expect(report({ ...complete, evidence: words(75), impact: words(40) })).rejects.toThrow('maximum')
+  await expect(report({ ...complete, report_url: 'https://example.feishu.cn/docx/' + 'word-'.repeat(IM_WORDS) }))
+    .rejects.toThrow('leaves no space')
+  expect(relaysOf('worker_report')).toHaveLength(0)
+  expect(vi.mocked(Commands.prototype.lark).mock.calls.filter(([args]) => args[1] === '+fetch')).toHaveLength(0)
+  const drive = fakeDrive(h)
+  drive.add('folder1', 'example', '报告', '**未确认回归。**\n\n样本不足。\n\n**先同机复测。**')
+  expect(await h.runTool(sessionId, 'orchestrator_read', { resource: 'report-folder' }))
+    .toEqual({ category: '帧率回退分析', parent_token: 'folder1' })
+  await report(complete)
+  await h.runtime.idle()
+  const delivery = [...Object.values(shortAnswer), report_url].join('\n')
+  expect(h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ delivery, summary: 'internal' })
+  expect(relaysOf('worker_report').at(-1)).toMatchObject({ delivery })
+  expect(relaysOf('worker_report').at(-1)).not.toHaveProperty('summary')
+})
+
+it('checks the full Feishu report before relay and re-reads the same document after corrections', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 分析性能'))
+  ticket.mandate.strength = 'inferred'
+  ticket.mandate.basis.rules = [AUTORUN_RULE_ID]
+  h.runtime.store.tickets.save(ticket)
+  const entry = fakeDrive(h).add('folder1', 'abcd', '帧率分析', '')
+  const doc = entry.url
+  const report_url = doc + '?from=copy#share-selection'
+  const report = () => h.runTool(sessionId, 'orchestrator_report', {
+    state: 'ready', summary: 'private', analysis: { ...shortAnswer, trace_basis: 'target_pair', report_url },
+  })
+  const lark = vi.mocked(Commands.prototype.lark)
+  const readback = (content: string) => { entry.content = content }
+  const title = '<title>帧率分析</title>\n\n'
+  const lead = '**尚不能确认回归。**'
+  const paragraph = '测'.repeat(150)
+  readback(' ')
+  await expect(report()).rejects.toThrow('Cannot read the Feishu report')
+  readback(title + '未确认回归。\n\n复测。\n\n~~~\n**日志**\n~~~')
+  await expect(report()).rejects.toThrow('Highlight the key findings')
+  readback(title + lead + '\n\n' + paragraph.repeat(3))
+  await expect(report()).rejects.toThrow('dense prose')
+  const dense = title + [lead, '', '# 分支证据', '', paragraph, '。', '', paragraph + '。'].join('\r\n')
+  readback(dense)
+  await expect(report()).rejects.toThrow('Markdown lines 7, 10')
+  readback(dense)
+  await expect(report()).rejects.toThrow('Edit the same document')
+  expect(relaysOf('worker_report')).toHaveLength(0)
+  expect(readdirSync(h.directory)).not.toContain('reports')
+  readback(title + ['测'.repeat(155), '', '基线来自其他分支。', '', '> 先复测。', '', '# 自定义标题', '', paragraph,
+    '', '[' + paragraph + '](https://example.test/trace)', '',
+    '| 分支 | 依据 |', '|-|-|', '| main | ' + paragraph + '。 |', '', '# 附录一　明细', paragraph + '。'].join('\n'))
+  await expect(report()).resolves.toMatchObject({ reported: true })
+  await h.runtime.idle()
+  expect(lark).toHaveBeenCalledWith(['docs', '+fetch', '--doc', doc, '--doc-format', 'markdown'])
+  expect(relaysOf('worker_report')).toHaveLength(1)
+  expect(relaysOf('worker_report')[0]).toMatchObject({ delivery: [...Object.values(shortAnswer), doc].join('\n') })
+})
+
+it('counts the Feishu link before accepting a Crash report and allows a shorter retry without duplicate work', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 看分布'))
+  ticket.mandate.strength = 'inferred'
+  ticket.mandate.basis.rules = [CRASH_RULE_ID]
+  const directory = join(h.directory, 'draft')
+  mkdirSync(directory)
+  ticket.execution!.directory = directory
+  h.runtime.store.tickets.save(ticket)
+  const content = '# 崩溃分布\n根因待核实。'
+  writeFileSync(join(directory, 'crash-distribution-report.md'), content)
+  const report = (evidence: string) => h.runTool(sessionId, 'orchestrator_report', {
+    state: 'ready', summary: 'internal only', analysis: { ...shortAnswer, evidence },
+  })
+  const answer = [shortAnswer.conclusion, shortAnswer.impact, shortAnswer.next_action].join('\n')
+  const before = h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report
+  const drive = fakeDrive(h)
+  const citation = 'https://example.feishu.cn/docx/doc1'
+  const remaining = IM_WORDS - wordCount(citation)
+  const capacity = remaining - wordCount(answer)
+  expect(capacity).toBeGreaterThan(0)
+  await expect(report(words(capacity + 1))).rejects.toThrow(`IM message has ${IM_WORDS + 1} words`)
+  await expect(report(words(capacity + 1))).rejects.toThrow(`${remaining} words left. Retry orchestrator_report`)
+  expect(h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toEqual(before)
+  expect(readdirSync(h.directory)).not.toContain('reports')
+  expect(relaysOf('worker_report')).toHaveLength(0)
+  await expect(report(words(capacity))).resolves.toMatchObject({ reported: true })
+  await h.runtime.idle()
+  const delivery = h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report!.delivery!
+  expect(wordCount(delivery)).toBe(IM_WORDS)
+  expect(delivery.endsWith(citation)).toBe(true)
+  expect(delivery).not.toContain(h.directory)
+  expect(drive.state.creates).toBe(1)
+  expect(drive.docs[0]!.parent_token).toBe('folder0')
+  expect(relaysOf('worker_report')).toHaveLength(1)
+  expect(relaysOf('worker_report')[0]).not.toHaveProperty('summary')
+})
+
+it('publishes general Markdown analyses into the assigned category and refuses an unrelated document', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 对比两次结果'))
+  const directory = join(h.directory, 'general')
+  mkdirSync(directory)
+  ticket.execution!.directory = directory
+  h.runtime.store.tickets.save(ticket)
+  const drive = fakeDrive(h)
+  const other = drive.add('folder0', 'privateCrash', 'Crash', 'private evidence')
+  const submit = (url?: string) => h.runTool(sessionId, 'orchestrator_report', {
+    state: 'ready', summary: 'internal details', analysis: { ...shortAnswer, report_url: url },
+  })
+  await expect(submit(other.url)).rejects.toThrow('outside its assigned folder')
+  expect(relaysOf('worker_report')).toHaveLength(0)
+  writeFileSync(join(directory, 'analysis-report.md'), '# 对比\n\n样本不足。')
+  await submit()
+  await h.runtime.idle()
+  expect(drive.docs[1]!.parent_token).toBe('folder3')
+  expect(relaysOf('worker_report').at(-1)).toMatchObject({ delivery: [...Object.values(shortAnswer), drive.docs[1]!.url].join('\n') })
+})
+
+it('flags wrapped Chinese prose once per assignment and skips structured Crash evidence', async () => {
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 看分布'))
+  const review = crashParagraphReview()
+  const text = '测'.repeat(150)
+  const evidence = [text, '', '| ' + text + ' |', '~~~log', text + '。', '~~~', '- ' + text + '。', '## 附录', text + '。']
+  expect(() => review(ticket, evidence.join('\r\n'))).not.toThrow()
+  const long = ['# 分布', '', text, '。', '', text + '。', '', ...evidence].join('\r\n')
+  expect(() => review(ticket, long)).toThrow('lines 3, 6 of')
+  expect(() => review(ticket, long)).not.toThrow()
+  expect(() => review({ ...ticket, assignments: [{ ...ticket.assignments.at(-1)!, id: 'next' }] }, long)).toThrow('lines 3, 6 of')
+})
+
+it('rejects missing or blank Crash reports and archives the full text outside the ticket before ready', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 看分布'))
+  ticket.mandate.strength = 'inferred'
+  ticket.mandate.basis.rules = [CRASH_RULE_ID]
+  const directory = join(h.directory, 'ticket')
+  mkdirSync(directory)
+  ticket.execution!.directory = directory
+  h.runtime.store.tickets.save(ticket)
+  const report = () => h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'internal', analysis: shortAnswer })
+  await expect(report()).rejects.toThrow('crash-distribution-report.md')
+  const file = join(directory, 'crash-distribution-report.md')
+  writeFileSync(file, '  ')
+  await expect(report()).rejects.toThrow('Empty Crash')
+  writeFileSync(file, '# 核对结果\n\n' + '本次报表仅统计当前版本。'.repeat(16))
+  await expect(report()).rejects.toThrow('lines 3 of')
+  expect(relaysOf('worker_report')).toHaveLength(0)
+  expect(readdirSync(h.directory)).not.toContain('reports')
+  writeFileSync(file, '# 核对结果\n没有关联单。')
+  const drive = fakeDrive(h)
+  drive.state.unreadable = true
+  await expect(report()).rejects.toThrow('readback denied')
+  expect(relaysOf('worker_report')).toHaveLength(0)
+  drive.state.unreadable = false
+  await report()
+  await h.runtime.idle()
+  const archived = readdirSync(join(h.directory, 'reports'), { recursive: true }).filter(f => String(f).endsWith('.md'))
+  expect(archived).toHaveLength(1)
+  const path = join(h.directory, 'reports', String(archived[0]))
+  expect(readFileSync(path, 'utf8')).toBe(readFileSync(file, 'utf8'))
+  const delivery = [...Object.values(shortAnswer), drive.docs[0]!.url].join('\n')
+  expect(drive.state.creates).toBe(1)
+  expect(delivery).not.toContain(path)
+  expect(relaysOf('worker_report').at(-1)).toMatchObject({ delivery })
+  expect(relaysOf('worker_report').at(-1)).not.toHaveProperty('summary')
+})
+
+it('checks project-local merge requests against the original 工蜂 project and rejects unverifiable results', async () => {
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 检查合并请求'))
+  ticket.mandate.actor.source = 'gongfeng'
+  const projects = [{ path: 'a/one', id: 1 }, { path: 'b/two', id: 2 }]
+  const meta = { project: 'b/two', projectId: '2' }
+  const gongfeng = vi.fn().mockResolvedValue([{ iid: 7, project_id: 1 }])
+  const host = { store: { tickets: { get: () => ticket } }, gongfeng: {
+    deployment: { gongfeng: { projects } }, triggers: { get: () => ({ meta }) },
+    commands: { withSignal: () => ({ gongfeng }) },
+  } } as unknown as ExecutorToolsHost
+  const report = executorTools(host, ticket).find(tool => tool.name === 'orchestrator_report')!
+  const run = () => report.execute({ state: 'ready', summary: 'done', merge_request: 7 }, new AbortController().signal)
+  await expect(run()).rejects.toThrow('Cannot verify')
+  expect(gongfeng).toHaveBeenCalledWith(expect.anything(), 'search_merge_request', { project_id: 'b/two', iid: 7 })
+  meta.projectId = '1'
+  await expect(run()).rejects.toThrow('Cannot resolve')
+  expect(gongfeng).toHaveBeenCalledTimes(1)
+})
 const notices = () => h.agents.get(h.runtime.masterId)!.inject.mock.calls
   .map(([message]) => JSON.parse(message.content.map(block => block.type === 'text' ? block.text : '').join('')) as Record<string, unknown>)
 

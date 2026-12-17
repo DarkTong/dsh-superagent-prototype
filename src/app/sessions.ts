@@ -15,7 +15,7 @@ import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
-import { bundledSkill } from './skill-files.ts'
+import { analysisReportSkill, bundledSkill } from './skill-files.ts'
 import { teamSkillDescription } from './ue5-oom-config.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
@@ -339,7 +339,7 @@ export class Sessions {
     previous?.dispose()
     const disposers: (() => void)[] = []
     for (const [name, content] of this.host.prompts.skills(version.config)) {
-      const bundled = bundledSkill(name)
+      const bundled = name === 'analysis-report' && !Object.hasOwn(version.config.skills, name) ? analysisReportSkill : bundledSkill(name)
       const body = version.config.skills[name] ?? ''
       const description = bundled?.description ?? (teamSkillDescription(body) || 'Custom dsh-superagent operational skill.')
       disposers.push(scope.skills.register({ name: `${SKILL_PREFIX}${name}`, description, content, source: 'runtime',

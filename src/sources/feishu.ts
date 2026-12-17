@@ -1,5 +1,6 @@
 /** Feishu source kind definition, policy synchronization, and Cordis plugin entry. */
 import type { Context } from '@deepseek-ai/cordis'
+import { CRASH_RULE_ID } from '../app/crash-distribution-config.ts'
 import { z } from 'zod'
 import { FeishuBotSchema } from '../deployment.ts'
 import { feishuLink, sendFeishu } from './feishu-channel.ts'
@@ -19,6 +20,9 @@ const MembersSchema = z.looseObject({
   has_more: z.boolean(), truncations: z.array(z.unknown()).optional(),
 })
 const FeishuConfigSchema = FeishuBotSchema.extend({
+  // Accept old settings snapshots, but discard any former personal Drive destination.
+  reportFolder: z.string().optional(),
+  privateReportIds: z.record(z.string().regex(/^ou_[a-zA-Z0-9]+$/), z.string().regex(/^oc_[a-zA-Z0-9]+$/)).default({}),
   readPageSize: z.number().int().min(1).max(50).default(20),
   linkTimeoutMs: z.number().int().min(1).max(90000).default(5000),
   chats: z.array(z.object({ chatId: z.string().regex(/^oc_[a-zA-Z0-9]+$/), name: z.string().trim().max(60).optional(), listen: z.enum(['mentions', 'all']) }).strict())
@@ -26,8 +30,20 @@ const FeishuConfigSchema = FeishuBotSchema.extend({
     .default([]),
   directMessages: z.boolean().default(true),
   otherChats: z.enum(['none', 'mentions']).default('none'),
-}).strict()
+  privateReports: z.array(z.object({ chatId: z.string().regex(/^oc_[a-zA-Z0-9]+$/), name: z.string().trim().max(60).optional(),
+    userId: z.string().regex(/^ou_[a-zA-Z0-9]+$/), ruleIds: z.preprocess(
+      value => typeof value === 'string' ? value.split(/[,，]/) : value,
+      z.array(z.string().trim().min(1)).min(1).refine(ids => new Set(ids).size === ids.length, 'Duplicate rule IDs')) }).strict()).default([]),
+}).strict().transform(({ reportFolder: _legacy, ...config }) => config)
 export type FeishuConfig = z.infer<typeof FeishuConfigSchema>
+/** Re-evaluate the entire match on delivery too. A new conflict invalidates an already queued private reply. */
+function privateRecipient(config: FeishuConfig, chatId: string, rules: string[]): string | null | undefined {
+  const matches = config.privateReports.filter(item => item.chatId === chatId && item.ruleIds.some(id => rules.includes(id)))
+  if (rules.includes(CRASH_RULE_ID) && !matches.some(item => item.ruleIds.includes(CRASH_RULE_ID))) return null
+  if (!matches.length) return undefined
+  const user = matches[0]!.userId
+  return config.directMessages && matches.every(item => item.userId === user) ? user : null
+}
 export const feishuKind: SourceKind<FeishuConfig> = {
   kind: SOURCE,
   refreshLabels: (host, signal) => refreshChatNames(sourceContext(host, feishuKind), signal),
@@ -46,6 +62,12 @@ export const feishuKind: SourceKind<FeishuConfig> = {
     { key: 'otherChats', type: 'select', label: { zh: '其他群', en: 'Other chats' }, options: [{ value: 'none', label: { zh: '不接收', en: 'Not received' } }, { value: 'mentions', label: { zh: '仅 @', en: '@ only' } }],
       hint: { zh: '机器人已加入、但没列在上面的群。“仅 @”接收那里 @ 机器人的消息；谁的消息能发起工作看策略里的准入。', en: 'Chats the bot has joined that are not listed above. "@ only" receives messages there that mention the bot; whose messages may originate work is the Policy\'s admission.' } },
     { key: 'directMessages', type: 'switch', label: { zh: '接收私聊', en: 'Direct messages' } },
+    { key: 'privateReports', type: 'rows', advanced: true, label: { zh: '规则结果私发', en: 'Private rule results' },
+      hint: { zh: '规则 ID 用逗号分隔。命中任一规则的自动工单在原群静默，收件人冲突时暂停投递。', en: 'Separate rule IDs with commas. Matching proactive tickets stay silent in the group. Conflicting recipients block delivery.' },
+      columns: [{ key: 'userId', type: 'text', label: { zh: '用户 open_id', en: 'User open_id' }, pattern: 'ou_[a-zA-Z0-9]+' },
+        { key: 'chatId', type: 'text', label: { zh: '来源群', en: 'Source chat' }, pattern: 'oc_[a-zA-Z0-9]+' },
+        { key: 'name', type: 'text', label: { zh: '收件人', en: 'Recipient' }, optional: true },
+        { key: 'ruleIds', type: 'text', label: { zh: '规则 ID', en: 'Rule ID' } }] },
     { key: 'readPageSize', type: 'number', advanced: true, min: 1, max: 50, label: { zh: '每页消息数', en: 'Messages per page' }, hint: { zh: '智能体读取线程和群历史时，每页的消息数。', en: 'Messages per page when agents read Threads and chat history.' } },
     { key: 'linkTimeoutMs', type: 'number', advanced: true, min: 1, max: 90000, label: { zh: '原消息链接的查询时限 / 毫秒', en: 'Original message link time limit / ms' },
       hint: { zh: '查询原消息链接最多等待的时间；超时后智能体改为直接读取原消息。', en: 'How long to wait for an original message\'s link; after that, agents read the message itself.' } },
@@ -60,8 +82,21 @@ export const feishuKind: SourceKind<FeishuConfig> = {
   // A reply goes only to a chat the Source still receives.
   channel: {
     allowed: (address, config) =>
-      feishuKind.scope!({ meta: { chatId: address.chatId ?? '', direct: address.direct === 'true' } }, config).listened,
+      address.userId ? privateRecipient(config, address.sourceChatId ?? '', address.ruleIds?.split(',') ?? []) === address.userId
+        : feishuKind.scope!({ meta: { chatId: address.chatId ?? '', direct: address.direct === 'true' } }, config).listened,
     send: sendFeishu, link: feishuLink,
+  },
+  resultChannel(mandate, config) {
+    if (mandate.strength !== 'inferred' || !mandate.basis.rules?.length || mandate.basis.source !== SOURCE) return undefined
+    const chatId = String(mandate.basis.scope?.chatId ?? '')
+    const rules = mandate.basis.rules
+    const userId = privateRecipient(config, chatId, rules)
+    if (userId == null) return userId
+    const destination = config.privateReportIds[userId]
+    return { source: SOURCE, thread: `feishu:${destination ?? userId}`, address: {
+      ...(destination ? { chatId: destination } : {}), direct: 'true', userId,
+      sourceChatId: chatId, ruleIds: rules.join(','),
+    } }
   },
   threadContext: feishuThreadContext,
   find: query => ({ threads: [], terms: [...new Set(query.match(/om_[A-Za-z0-9_-]+/g) ?? [])] }),

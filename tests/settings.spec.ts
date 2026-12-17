@@ -4,7 +4,7 @@ import { UserError } from '../src/core/index.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { Setup } from '../src/app/setup.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
-import { startRuntime, type Host } from './fixtures/host.ts'
+import { CHAT, MEMBER, startRuntime, type Host } from './fixtures/host.ts'
 
 let h: Host | undefined
 afterEach(async () => { await h?.stop(); h = undefined })
@@ -14,6 +14,32 @@ function deferred<T>() {
   return { promise, resolve }
 }
 const model = { provider: 'worker-provider', model: 'worker-model' }
+
+it('discards a retired report destination on save and keeps account changes panel-only', async () => {
+  h = await startRuntime()
+  const { settings, store } = h.runtime
+  const { config } = store.settings().sources.feishu!
+  const value = { enabled: true, config: { ...config, reportFolder: 'https://team.feishu.cn/drive/folder/folderA' } }
+  const rev = store.blockRevision('source:feishu')
+  await expect(settings.save('source:feishu', { ...value, config: { ...config, cli: 'other-bot' } }, rev, 'tool'))
+    .rejects.toThrow(new UserError('panelOnlyAccounts'))
+  await settings.save('source:feishu', value, rev, 'panel')
+  expect(store.settings().sources.feishu!.config).not.toHaveProperty('reportFolder')
+})
+
+it('checks the roster once without sending a private message when saving report routes', async () => {
+  h = await startRuntime()
+  const { settings, store } = h.runtime
+  const config = store.settings().sources.feishu!.config
+  const lark = vi.mocked(Commands.prototype.lark).mockClear()
+  const save = (userId: string) => settings.save('source:feishu', { enabled: true, config: { ...config,
+    privateReports: ['one', 'two'].map(rule => ({ chatId: CHAT, userId, ruleIds: [rule] })) } },
+  store.blockRevision('source:feishu'), 'panel')
+  await save(MEMBER)
+  expect(lark.mock.calls.map(([args]) => args.slice(0, 2))).toEqual([['im', '+chat-members-list']])
+  await expect(save('ou_unknown')).rejects.toThrow('not a member')
+  expect(lark.mock.calls.every(([args]) => args.includes('+chat-members-list'))).toBe(true)
+})
 
 it('refuses a save of a block that another save changed during its model or account check, and saves nothing of it', async () => {
   h = await startRuntime()

@@ -23,6 +23,8 @@ function load(name: string) {
 }
 /** The Source kinds that ship a bundled skill, by the name a prompt part and a Session register them under. */
 export const SKILL_SOURCES = ['feishu', 'github', 'gongfeng'] as const
+/** Shared writing and delivery guidance, independent of the installed Sources. */
+export const analysisReportSkill = load('analysis-report')
 export type SkillSource = typeof SKILL_SOURCES[number]
 export const bundledSkills = Object.fromEntries(SKILL_SOURCES.map(name => [name, load(name)])) as Record<SkillSource, ReturnType<typeof load>>
 /** The bundled skill a name names, or undefined for a team skill. */
