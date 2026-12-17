@@ -95,7 +95,8 @@ export function triggerView(view: Snapshot, trigger: Trigger, threadDecisions?: 
   const decided = !!disposition?.acked?.length || (!!decision && settled(decision))
   const unjudged = !!disposition?.filtered || decision?.kind === 'unavailable' || delivered || (!!disposition?.fanout.length && !decided)
     || (!!decision && !decided)
-  const requeue = trigger.human && !queued && !evaluating && unjudged
+  const requeue = !queued && !evaluating && (trigger.human && unjudged
+    || decision?.kind === 'unavailable' && !delivered && !decision.dismissed && !decision.dismissedTriggers?.includes(trigger.id))
   return { id: trigger.id, source: trigger.source, actor: view.actor(trigger.actor, trigger.human), human: trigger.human, at: trigger.at,
     text: plain(readable(trigger.text), true),
     preview: preview(trigger.text), url: trigger.url, threads: trigger.threads.map(threadKey), actions: { requeue },

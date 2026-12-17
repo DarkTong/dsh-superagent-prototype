@@ -22,7 +22,7 @@ import type { TextCache } from './cache.ts'
 import type { LinkTarget, ViewHost } from './views/records.ts'
 import type { Variable } from './execution-environment.ts'
 import { policyHistory } from './settings-history.ts'
-import { overview } from './views/overview.ts'
+import { overview, unjudged } from './views/overview.ts'
 import { settingsView } from './views/settings.ts'
 import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
@@ -40,6 +40,7 @@ export interface HttpHost {
   readonly executor: Pick<DshExecutor, 'activeCount'>
   readonly health: Record<string, Health>
   readonly machine: Machine
+  readonly recovery: import('./model-recovery.ts').ModelRecovery
   readonly masterId: string
   /** Resolves once startup finishes or setup determines what is still missing. */
   readonly ready: Promise<void>
@@ -150,7 +151,7 @@ const count = z.coerce.number().int().nonnegative()
 const PromptsQuery = z.object({ revision: count.optional(), offset: count.default(0) })
 const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-9-]*$/)])
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
-const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
+const SaveRequest = z.object({ applyCurrent: z.boolean().optional(), value: z.unknown(), revision: z.number().int().nonnegative() })
 
 function routes(runtime: HttpHost): Routes {
   const { store } = runtime
@@ -159,7 +160,7 @@ function routes(runtime: HttpHost): Routes {
   return {
     'GET state': () => stateView(runtime),
     'GET overview': () => overview(views(runtime), runtime.health, policyVersion(store.settings()),
-      executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem ?? Object.values(runtime.sourceProblems ?? {})[0]),
+      executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem ?? Object.values(runtime.sourceProblems ?? {})[0], runtime.recovery.view()),
     'GET search': ({ query }) => search(views(runtime), query.q ?? '', runtime.sourceLinks),
     'GET sources': () => sourcesStatus(views(runtime), runtime.health, setupState(runtime)),
     'GET settings': () => settingsView(store, runtime.sources, runtime.health, setupState(runtime), runtime.machine.stateDir),
@@ -202,11 +203,45 @@ function routes(runtime: HttpHost): Routes {
       const known = !block.startsWith('source:') || runtime.sources.instances().some(instance => `source:${instance.id}` === block)
       if (!known) throw new RouteError(404, 'Source not found')
       const request = SaveRequest.parse(await body())
-      return runtime.settings.save(block, request.value, request.revision, 'panel')
+      const saved = await runtime.settings.save(block, request.value, request.revision, 'panel')
+      if (block !== 'eval' || !request.applyCurrent) return saved
+      const applied = await runtime.recovery.apply(saved.revision).catch(() => false)
+      runtime.requestPass()
+      return { ...saved, applied }
     },
     'GET policy/history': () => policyHistory(store, runtime.sources, policyVersion(store.settings())),
     'POST policy-sync/:id': async ({ params }) => ({ policy: await runtime.settings.sync(params.id) }),
     'POST setup/check': () => { runtime.checkSetup(); return { restarting: true } },
+    'POST evaluations/review': async ({ body }) => {
+      const input = z.object({ action: z.enum(['retry', 'dismiss']), policyVersion: z.string(),
+        items: z.array(z.object({ triggerId: z.string(), decisionId: z.string() })).min(1).max(200) }).parse(await body())
+      if (input.policyVersion !== policyVersion(store.settings())) throw new SettingsConflict('Policy changed. Refresh the preview.')
+      const changed = store.atomic(() => {
+        const open = new Map(unjudged(store).map(row => [row.trigger.id, row.decision.id]))
+        let count = 0
+        for (const { triggerId, decisionId } of input.items) {
+          if (open.get(triggerId) !== decisionId) continue
+          open.delete(triggerId)
+          if (input.action === 'retry') {
+            if (!runtime.engine.reevaluate(triggerId)) continue
+          } else {
+            const decision = store.decisions.get(decisionId)!
+            decision.dismissedTriggers = [...decision.dismissedTriggers ?? [], triggerId]
+            if (decision.triggerIds.every(id => decision.dismissedTriggers!.includes(id))) decision.dismissed = true
+            store.decisions.save(decision)
+          }
+          count++
+        }
+        return count
+      })
+      if (changed) runtime.requestPass()
+      return { changed, skipped: input.items.length - changed }
+    },
+    'POST models/recover': () => {
+      runtime.recovery.retry()
+      runtime.requestPass()
+      return { requested: true }
+    },
     'GET models': () => runtime.models(),
     'GET prompts': ({ query }) => { const { revision, offset } = PromptsQuery.parse(query); return promptsView(runtime, revision, offset) },
     'PUT prompts': async input => {

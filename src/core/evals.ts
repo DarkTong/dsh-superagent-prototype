@@ -67,6 +67,17 @@ export class Evals extends EnginePart {
     this.repo.threads.save(thread)
     this.options.assessor.release?.(id)
   }
+  /** A failed model turn consumed the card. Re-admit only still undecided work, without charging a timeout. */
+  deferDelivered(): void {
+    for (const thread of this.repo.threads.active()) {
+      const evaluation = thread.evaluating
+      if (!evaluation?.delivered) continue
+      delete thread.evaluating
+      thread.pending = [...new Set([...evaluation.triggerIds, ...thread.pending])]
+      this.repo.threads.save(thread)
+      this.options.assessor.release?.(evaluation.id)
+    }
+  }
   /** Start one Eval of the Triggers queued on a Thread, judged by the gate, and ask the assessor for it. */
   start(threadKeyValue: string, policy: Policy): void {
     const thread = this.repo.threads.get(threadKeyValue)!

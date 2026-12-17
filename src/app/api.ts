@@ -35,10 +35,13 @@ export interface Api {
   'POST tickets/:id/retry': { response: { retried: true } }
   'POST tickets/:id/stop': { response: { stopped: true } }
   'POST executor/pause': { body: { paused: boolean }; response: { paused: boolean } }
-  'PUT settings/:block': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }
+  'PUT settings/:block': { body: { value: unknown; revision: number; applyCurrent?: boolean }; response: { revision: number; restarting: boolean; applied?: boolean } }
   'GET policy/history': { response: HistoryView }
   'POST policy-sync/:id': { response: { policy: unknown } }
   'POST setup/check': { response: { restarting: true } }
+  'POST evaluations/review': { body: { action: 'retry' | 'dismiss'; policyVersion: string
+    items: { triggerId: string; decisionId: string }[] }; response: { changed: number; skipped: number } }
+  'POST models/recover': { response: { requested: true } }
   'GET models': { response: ModelCatalog }
   'GET prompts': { query?: { revision?: number; offset?: number }; response: PromptsView }
   'PUT prompts': { body: { config: PromptConfig; baseRevision: number }; response: { revision: number; context_delivery: Delivery } }

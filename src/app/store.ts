@@ -29,6 +29,7 @@ export interface SettingsVersion {
  * Older databases missing a column get it added on open and populated by SQLite from stored JSON rows.
  */
 const SETS: Record<string, Record<string, string>> = {
+  decision: { unavailable: "TEXT AS (CASE WHEN value ->> '$.kind' = 'unavailable' AND value ->> '$.dismissed' IS NULL THEN value ->> '$.at' END)" },
   ticket: {
     open: "INTEGER AS (CASE WHEN value -> '$.ended' IS NULL THEN 1 END)",
     // Only the latest assignment can be pending or running because the Engine closes one before adding the next.

@@ -1,5 +1,7 @@
 /** Eval status view (Decision log) and Eval settings group (Policy rules, per-Source admission, and assessor settings). */
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { defaultFallbacks } from '../model-fallbacks.ts'
+import { autorunRule, autorunThreshold } from '../app/autorun-avgfps-config.ts'
 import { ADMISSION_DEFAULTS, ADMISSION_OPTIONS, type Admission, type AdmissionCell } from '../admission.ts'
 import type { AdmissionRowView } from '../sources/kind.ts'
 import { LIMITS } from '../limits.ts'
@@ -43,6 +45,7 @@ function RuleRow({ rule, expanded, onToggle, onChange, onDuplicate, onRemove }: 
   rule: Rule; expanded: boolean; onToggle: () => void; onChange: (rule: Rule) => void; onDuplicate: () => void; onRemove: () => void
 }) {
   const { t } = usePanel()
+  const threshold = autorunThreshold(rule)
   const name = rule.name.trim() || t('newRule')
   return <li className="dt-rule">
     <DisclosureRow icon={<span className="dt-rule-dot" data-enabled={rule.enabled
@@ -51,6 +54,11 @@ function RuleRow({ rule, expanded, onToggle, onChange, onDuplicate, onRemove }: 
       <div className="dt-rule-body">
         <Field label={t('ruleName')}><Input value={rule.name} required maxLength={LIMITS.ruleName} onChange={event => onChange({ ...rule,
           name: event.target.value })} /></Field>
+        {threshold !== undefined && <Field label={t('fpsThreshold')}>
+          <Input type="number" min="0.01" step="0.01" value={threshold}
+            onChange={event => { const n = Number(event.target.value)
+              if (Number.isFinite(n) && n > 0) onChange({ ...rule, instruction: autorunRule(n).instruction }) }} />
+        </Field>}
         <Field label={t('ruleInstruction')}>
           <textarea className="dt-textarea" rows={4} required maxLength={LIMITS.ruleInstruction} value={rule.instruction}
             placeholder={t('ruleInstructionPlaceholder')}
@@ -190,11 +198,18 @@ function PolicyBlock() {
 }
 
 function EvalBlock() {
-  const { t } = usePanel()
+  const { t, call, notify } = usePanel()
+  const [applyCurrent, setApply] = useState(false)
   const block = useSettings().settings.blocks.eval
   const saved = { ...block.value, timeoutSeconds: String(block.value.timeoutSeconds) }
-  const draft = useBlockDraft('eval', saved, block.revision, value => ({ ...value, timeoutSeconds: numberOf(value.timeoutSeconds) }))
+  const draft = useBlockDraft('eval', saved, block.revision, value => ({ ...value, timeoutSeconds: numberOf(value.timeoutSeconds) }), applyCurrent)
   const value = draft.value
+  useEffect(() => { if (!draft.dirty || !value.model) setApply(false) }, [draft.dirty, value.model])
+  const alternatives = value.fallbackModels ?? defaultFallbacks(value.model)
+  const apply = useAction(async () => {
+    const result = await call('PUT settings/:block', { block: 'eval', body: { value: block.value, revision: block.revision, applyCurrent: true } })
+    notify(t(result.applied ? 'modelApplied' : 'modelApplyFailed'))
+  })
   const edit = (next: Partial<typeof value>) => draft.edit({ ...value, ...next })
   return <form className="dt-form dt-block" onSubmit={event => { void draft.submit(event) }}>
     <Fields disabled={draft.busy}>
@@ -210,6 +225,29 @@ function EvalBlock() {
       </Field>
       <Section title={t('assessorModel')} hint={t('assessorModelHint')}>
         <ModelField id="dt-eval-model" value={value.model} onChange={model => edit({ model })} />
+        {value.model && (draft.dirty ? <label className="dt-flow">
+          <Switch checked={applyCurrent} label={t('applyCurrent')} onChange={setApply} /> {t('applyCurrent')}
+        </label> : <Button variant="outline" size="sm" disabled={apply.busy} onClick={() => void apply.run()}>{t('applyNow')}</Button>)}
+      </Section>
+      <Section title={t('fallbackModels')} hint={t('fallbackHint')}>
+        {alternatives.map((item, index) => <div key={index} className="dt-block">
+          <ModelField id={'dt-alt-' + index} value={item}
+            onChange={model => edit({ fallbackModels: alternatives.map((m, i) => i === index ? model ?? { provider: '', model: '' } : m) })} />
+          <div className="dt-actions">
+            <Button variant="ghost" size="sm" disabled={!index} onClick={() => {
+              const next = [...alternatives]
+              next.splice(index - 1, 0, ...next.splice(index, 1))
+              edit({ fallbackModels: next })
+            }}>{t('moveEarlier')}</Button>
+            <Button variant="ghost" size="sm" onClick={() => edit({ fallbackModels: alternatives.filter((_, i) => i !== index) })}>{t('remove')}</Button>
+          </div>
+        </div>)}
+        <div className="dt-actions">
+          <Button variant="outline" size="sm" disabled={alternatives.length >= 8}
+            onClick={() => edit({ fallbackModels: [...alternatives, { provider: value.model?.provider ?? '', model: '' }] })}>{t('addFallback')}</Button>
+          <Button variant="ghost" size="sm" onClick={() => edit({ fallbackModels: [] })}>{t('disableFallback')}</Button>
+          <Button variant="ghost" size="sm" onClick={() => edit({ fallbackModels: undefined })}>{t('resetFallback')}</Button>
+        </div>
       </Section>
     </Fields>
     <SaveBar {...draft} onDiscard={draft.discard} />

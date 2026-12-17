@@ -84,7 +84,12 @@ export const EvalConfigSchema = z.object({
   mode: z.enum(['off', 'observe', 'auto']).default('observe'),
   timeoutSeconds: z.number().int().min(LIMITS.evalTimeoutSeconds.min).max(LIMITS.evalTimeoutSeconds.max).default(120),
   model: RoleModelSchema.nullable().default(null),
-}).strict()
+  /** Undefined inherits the example provider preset. An explicit empty list disables failover. */
+  fallbackModels: z.array(RoleModelSchema).max(8).optional(),
+}).strict().refine(value => {
+  const routes = [value.model, ...value.fallbackModels ?? []].filter((r): r is RoleModel => !!r)
+  return new Set(routes.map(r => JSON.stringify([r.provider, r.model]))).size === routes.length
+}, 'Duplicate model route')
 const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => name !== '.' && name !== '..', 'Not a command name')
   .refine(name => !WORKER_COMMANDS.includes(name), `${WORKER_COMMANDS.join(', ')} cannot be blocked`)
 /** Executor settings: worker model, concurrency, ticket directory root (empty defaults to `<stateDir>/work`), `prepare` command, and blocked commands. */

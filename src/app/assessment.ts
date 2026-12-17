@@ -1,4 +1,6 @@
 /** Proactive candidate assessment for the main Session: relays candidate cards, serves bounded context reads, and records outcomes. */
+import { fixedCandidate } from './fixed-assessment.ts'
+import { Later } from './effects.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
 import { reasonText, threadKey, type Assessor, type AssessmentOutcome, type Candidate, type EngineForMainSession,
@@ -53,13 +55,15 @@ export interface AssessorHost {
   readonly deployment: Deployment
   /** Durable effect queue through which candidate assessments are delivered. */
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
+  reportOwner?(report: string): string | undefined
+  holdDelivery?(reserved?: boolean): boolean
   settings(): Settings
   /** Whether processing is paused, which holds candidate deliveries. */
   paused(): boolean
   /** Thread context reader for `trigger`'s Source, or `undefined` when the Source has none. */
   threadContext(trigger: Trigger): TriggerContext | undefined
   /** Delivers a candidate card to the main Session once per request ID, resolving after the Session receives it. */
-  deliver(requestId: string, text: string): Promise<void>
+  deliver(requestId: string, text: string, authorize: () => void, accepted: () => void): Promise<void>
   candidateCard(candidate: Candidate): Promise<Record<string, unknown>>
 }
 
@@ -96,8 +100,26 @@ export class MasterAssessor implements Assessor {
     host.effects.handle('assessment', async ({ triggerId }, evalId) => {
       const candidate = this.host.engine.candidate(triggerId)
       if (candidate?.evalId !== evalId) return
-      await this.host.deliver(`candidate:${evalId}`, JSON.stringify({ kind: 'candidate', ...await this.host.candidateCard(candidate) }))
-      this.host.engine.candidateDelivered(evalId)
+      const fixed = fixedCandidate(this.host.settings(), candidate, this.host.reportOwner)
+      if (fixed) {
+        this.host.engine.decide(triggerId, { ...fixed, evalId })
+        return
+      }
+      if (this.host.holdDelivery?.()) throw new Later()
+      const card = await this.host.candidateCard(candidate)
+      if (!this.live(evalId, candidate.triggers[0]!)) return
+      if (this.host.paused() || this.host.holdDelivery?.()) throw new Later()
+      // Recheck after asynchronous inbox lookup. Register acceptance before the agent can fail during a persistence flush.
+      const authorize = () => {
+        if (!this.live(evalId, candidate.triggers[0]!) || this.host.paused() || this.host.holdDelivery?.(true)) throw new Later()
+      }
+      let accepted = false
+      const mark = () => {
+        if (!accepted) this.host.engine.candidateDelivered(evalId)
+        accepted = true
+      }
+      await this.host.deliver(`candidate:${evalId}`, JSON.stringify({ kind: 'candidate', ...card }), authorize, mark)
+      mark()
     }, { limit: () => host.paused() ? 0 : 4 })
   }
   /** Enqueues an `assessment` effect to deliver `candidate`'s card to the main Session. */

@@ -206,6 +206,8 @@ export interface Decision {
   audit?: Record<string, unknown>
   /** A person dismissed the problem an unavailable Decision shows. */
   dismissed?: true
+  /** Individual acknowledgements when only part of a failed batch was reviewed. */
+  dismissedTriggers?: string[]
 }
 
 export type AssignmentState = 'pending' | 'running' | 'ended'

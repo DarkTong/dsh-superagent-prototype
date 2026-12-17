@@ -65,6 +65,13 @@ export function storeReads(db: DatabaseSync) {
     return { items: rows.slice(0, limit).map(row => JSON.parse(String(row.value)) as Decision), more: rows.length > limit }
   },
   /** Newest decisions of the given kinds, for surfaces that must surface rare outcomes among many ignores. */
+  /** A later decision only supersedes the original messages it actually covers. */
+  unresolved: (since: string) => db.prepare(`SELECT d.value, msg.value AS triggerId
+    FROM decision d, json_each(d.value, '$.triggerIds') msg
+    WHERE d.unavailable >= ?
+      AND NOT EXISTS (SELECT 1 FROM decision newer, json_each(newer.value, '$.triggerIds') item
+        WHERE newer.thread = d.thread AND newer.rowid > d.rowid AND item.value = msg.value)
+    ORDER BY d.rowid DESC`).all(since).map(row => ({ decision: JSON.parse(String(row.value)) as Decision, triggerId: String(row.triggerId) })),
   decisionsOfKinds: (kinds: string[], limit = 30): Decision[] => db.prepare(`SELECT value FROM decision WHERE json_extract(value, '$.kind') IN (${kinds.map(() => '?').join(',')}) ORDER BY rowid DESC LIMIT ?`).all(...kinds, limit).map(row => JSON.parse(String(row.value)) as Decision),
   /** Messages whose `reply` effect failed, with consecutive failure count and last error, oldest first. */
   failingReplies: (): (Receipt & { attempts: number; error: string })[] => db.prepare(`SELECT o.value, e.attempts, e.error FROM effect e

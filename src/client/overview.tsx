@@ -1,5 +1,6 @@
 /** Overview page: pending Tickets requiring human action, active system problems, 24-hour flow counts, and Executor load. */
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
+import type { ApiResponse } from '../app/api.ts'
 import { usePoll, type Problem } from './api.ts'
 import { Button, Icon } from './controls.tsx'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
@@ -8,7 +9,7 @@ import { TicketLine } from './rows.tsx'
 import { healthText, localized, reasonLabel, valueLabel, readableMarkers } from './text.ts'
 import { CheckSetupButton, ConfirmButton, Hint, LoadState, Section, SetupMessage } from './widgets.tsx'
 
-function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () => Promise<void> }) {
+function ProblemLine({ problem, onChanged, version }: { problem: Problem; onChanged: () => Promise<void>; version?: string }) {
   const { t, call, navigate } = usePanel()
   const post = useAction((request: () => Promise<unknown>) => request(), { reload: onChanged })
   const row = (title: string, detail: ReactNode, route: Route | undefined, hint?: string, actions?: ReactNode) => <li
@@ -50,7 +51,9 @@ function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () =
         <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />} disabled={post.busy}
           onClick={() => { void post.run(() => call('POST triggers/:id/requeue', { id: problem.triggerId })) }}>{t('requeue')}</Button>
         <Button variant="outline" size="sm" icon={<Icon name="dismiss" size={14} />} disabled={post.busy}
-          onClick={() => { void post.run(() => call('POST decisions/:id/dismiss', { id: problem.decisionId })) }}>{t('dismiss')}</Button>
+          onClick={() => { void post.run(() => problem.batch && version ? call('POST evaluations/review', { body: {
+            policyVersion: version, action: 'dismiss', items: [{ triggerId: problem.triggerId, decisionId: problem.decisionId }] } })
+            : call('POST decisions/:id/dismiss', { id: problem.decisionId })) }}>{t('dismiss')}</Button>
       </>)
     case 'outgoing': return row(t('problemReply', { source: valueLabel(t, 'source', problem.outgoing.channel.source),
       attempts: problem.outgoing.attempts }),
@@ -58,11 +61,93 @@ function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () =
   }
 }
 
+type Overview = ApiResponse<'GET overview'>
+type Unresolved = Extract<Problem, { kind: 'eval-unavailable' }>
+const routeName = (m?: { provider: string; model: string; reasoningEffort?: string } | null) =>
+  m ? [m.provider, m.model, m.reasoningEffort].filter(Boolean).join(' / ') : '—'
+const stamp = (time?: number) => time ? new Date(time).toLocaleString() : '—'
+
+function Models({ models, reload }: { models: NonNullable<Overview['models']>; reload: () => Promise<void> }) {
+  const { t, call, navigate } = usePanel()
+  const incident = models.incident
+  return <Section title={t('modelStatus')} action={<Button variant="ghost" size="sm"
+    onClick={() => navigate(settingsRoute('eval'))}>{t('assessorModel')}</Button>}>
+    <div className="dt-flow">{t('actualModel')} <strong>{routeName(models.actual)}</strong> · {t('lastSuccessAt')} {stamp(models.lastSuccess)}</div>
+    <Hint>{t('configuredModel')} {routeName(models.primary)} · {t('workerDefault')} {routeName(models.executor)}</Hint>
+    {incident && <div className="dt-row dt-att dt-att-error">
+      <div className="dt-row-main">
+        <strong>{t(`incident.${incident.kind}`)} {incident.status} · {t(`phase.${incident.phase}`)}</strong>
+        <p>{routeName(incident.failed)} · {stamp(incident.since)} × {incident.failures}
+          {incident.phase === 'wait' && ' → ' + stamp(incident.next)}</p>
+        {incident.phase === 'blocked' && <ConfirmButton label={t('retryModel')} title={t('retryModel')} message={t('retryModelHint')}
+          onConfirm={async () => { await call('POST models/recover'); await reload() }} />}
+      </div>
+    </div>}
+    {models.waiting.length > 0 && <details><summary>{t('waitingAssessments')} · {models.waiting.length}</summary>
+      {models.waiting.map(item => <div key={item.id}><button className="dt-textlink" type="button"
+        onClick={() => navigate({ page: 'trigger', id: item.thread, query: { trigger: item.id } })}>{item.title}</button></div>)}
+    </details>}
+    {!!models.workers.length && <details><summary>{t('workerIssues')} · {models.workers.length}</summary>
+      {models.workers.map(item => <p key={item.id}>
+        <button className="dt-textlink" type="button" onClick={() => navigate({ page: 'execution', id: item.id })}>{item.title}</button>
+        {' · '}{t(`incident.${item.kind}`)} {item.status}{item.retryAt && ' → ' + stamp(item.retryAt)}
+      </p>)}</details>}
+    {!!models.history?.length && <details><summary>{t('recoveredHistory')} · {models.history.length}</summary>
+      {models.history.map(row => <p key={row.since}>{t(`incident.${row.kind}`)} {row.status} · {routeName(row.failed)}
+        {' · '}{stamp(row.since)} → {stamp(row.resolved)}</p>)}</details>}
+  </Section>
+}
+
+function Reviews({ rows, reload, version }: { rows: Unresolved[]; reload: () => Promise<void>; version: string }) {
+  const { call, t, notify } = usePanel()
+  const [checked, setChecked] = useState<string[]>([])
+  const [preview, setPreview] = useState<{ rows: Unresolved[]; version: string }>()
+  const selected = rows.filter(row => checked.includes(row.triggerId))
+  const action = useAction(async (kind: 'retry' | 'dismiss') => {
+    if (!preview) return
+    const result = await call('POST evaluations/review', { body: { policyVersion: preview.version, action: kind,
+      items: preview.rows.map(({ triggerId, decisionId }) => ({ triggerId, decisionId })) } })
+    notify(t('batchResult', result))
+    setPreview(undefined)
+    setChecked([])
+    await reload()
+  })
+  const forecast = (row: Unresolved) => t(row.forecast === 'accept' ? 'predictAccept' : row.forecast === 'ignore'
+    ? 'predictIgnore' : row.forecast === 'unavailable' ? 'predictBlocked' : 'predictModel')
+  return <Section title={t('outstandingReviews')} count={rows.length}>
+    {preview ? <>
+      <Hint>{t('batchHint')}</Hint>
+      <ol>{preview.rows.map(row => <li key={row.triggerId}>{forecast(row)} · {row.thread.title}</li>)}</ol>
+      <div className="dt-actions">
+        <Button size="sm" disabled={action.busy} onClick={() => void action.run('retry')}>{t('batchRetry')}</Button>
+        <Button variant="outline" size="sm" disabled={action.busy} onClick={() => void action.run('dismiss')}>{t('batchDismiss')}</Button>
+        <Button variant="ghost" size="sm" disabled={action.busy} onClick={() => setPreview(undefined)}>{t('cancel')}</Button>
+      </div>
+    </> : <>
+      <div className="dt-actions">
+        <label><input type="checkbox" checked={selected.length === Math.min(200, rows.length)}
+          onChange={event => setChecked(event.target.checked ? rows.slice(0, 200).map(row => row.triggerId) : [])} />{t('reviewAll')}</label>
+        <Button size="sm" variant="outline" disabled={!selected.length}
+          onClick={() => setPreview({ rows: selected, version })}>{t('batchReview')} ({selected.length})</Button>
+      </div>
+      {rows.map(row => <div key={row.triggerId}>
+        <label className="dt-flow"><input type="checkbox" checked={checked.includes(row.triggerId)}
+          disabled={selected.length >= 200 && !checked.includes(row.triggerId)}
+          onChange={event => setChecked(event.target.checked ? [...checked, row.triggerId] : checked.filter(id => id !== row.triggerId))} />
+          {forecast(row)} · {stamp(Date.parse(row.at))}</label>
+        <ul className="dt-list dt-cards"><ProblemLine problem={row} onChanged={reload} version={version} /></ul>
+      </div>)}
+    </>}
+  </Section>
+}
+
 export function OverviewPage() {
   const { t, call, navigate } = usePanel()
   const { setup } = usePanelData()
   const { data, error, reload } = usePoll(() => call('GET overview'), [])
   if (!data) return <LoadState error={error} loading />
+  const reviews = data.problems.filter((p): p is Unresolved => p.kind === 'eval-unavailable')
+  const others = data.problems.filter(p => p.kind !== 'eval-unavailable')
   const stat = (label: string, value: ReactNode, route?: Route) => <span className="dt-stat">
     <span className="dt-stat-label">{label}</span>
     {route ? <button type="button" className="dt-textlink dt-stat-value" onClick={() => navigate(route)}>{value}</button> : <span
@@ -72,13 +157,15 @@ export function OverviewPage() {
     onClick={() => navigate(route)}>{t('details')}</button>
   return <>
     {error && <LoadState error={error} loading={false} />}
+    {data.models && <Models models={data.models} reload={reload} />}
     <Section title={t('pendingTickets')} count={data.person.length}>
       {data.person.length ? <ul className="dt-list dt-cards">{data.person.map(ticket => <TicketLine key={ticket.id} ticket={ticket} question
         onChanged={reload} />)}</ul>
         : <Hint>{t('needsYouNone')}</Hint>}
     </Section>
-    {data.problems.length > 0 && <Section title={t('problems')} count={data.problems.length}>
-      <ul className="dt-list dt-cards">{data.problems.map((problem, index) => <ProblemLine key={index} problem={problem}
+    {reviews.length > 0 && <Reviews rows={reviews} version={data.policyVersion} reload={reload} />}
+    {others.length > 0 && <Section title={t('problems')} count={others.length}>
+      <ul className="dt-list dt-cards">{others.map((problem, index) => <ProblemLine key={index} problem={problem}
         onChanged={reload} />)}</ul>
     </Section>}
     <Section title={t('lastDay')} action={more({ page: 'trigger', query: { filter: 'recent' } })}>

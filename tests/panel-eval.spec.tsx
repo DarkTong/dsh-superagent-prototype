@@ -7,6 +7,27 @@ import { usePanel, mount, remount, settle, all, find, tab, click, type, text, fi
 import { server } from './fixtures/panel-server.ts'
 
 usePanel()
+it('orders the example provider defaults, saves an explicit list, and can turn fallback off', async () => {
+  server.settings.eval.model = { provider: 'example-provider', model: 'example-primary' }
+  await mount()
+  await click(tab(zh['tab.settings']))
+  await click(find(zh['term.eval'], '.dt-settings-link'))
+  const order = () => all('input[list^="dt-alt-"][list$="-models"]').map(input => (input as HTMLInputElement).value)
+  expect(order()).toEqual(['example-first', 'example-second', 'example-third'])
+  await click(all('button').filter(b => b.textContent === zh.moveEarlier)[1]!)
+  expect(order()[0]).toBe('example-second')
+  await click(zh.save)
+  expect(server.settings.eval.fallbackModels?.map(m => m.model)).toEqual(order())
+  await click(zh.disableFallback)
+  await click(zh.save)
+  expect(server.settings.eval.fallbackModels).toEqual([])
+  await click(zh.resetFallback)
+  await click(zh.save)
+  expect(server.settings.eval.fallbackModels).toBeUndefined()
+  await click(zh.applyNow)
+  expect(server.requests.at(-1)).toMatchObject({ method: 'PUT', path: 'settings/eval', body: { applyCurrent: true } })
+})
+
 it('opens the Decisions under Policy from the flow line with their reasons, Decisions that start work first, filterable by kind',
   async () => {
   await mount()
@@ -175,7 +196,7 @@ it('lists each Source\'s bots next to its people and saves them, and sets the Gi
   }
   expect(lists()).toEqual(['能发起工作的飞书用户', '消息可以成为候选的机器人'])
   const bot = await add('消息可以成为候选的机器人')
-  await type(bot.querySelector<HTMLInputElement>('input[aria-label="App ID 或 open_id"]')!, 'cli_reviewer')
+  await type(bot.querySelector<HTMLInputElement>('input[aria-label="open_id"]')!, 'ou_reviewer')
   await type(bot.querySelector<HTMLInputElement>('input[aria-label="名字"]')!, '评审机器人')
   await click(find(zh['source.github'], '.dt-subtab'))
   expect(lists()).toEqual(['能发起工作的 GitHub 账号', '评论可以成为候选的机器人'])
@@ -186,7 +207,7 @@ it('lists each Source\'s bots next to its people and saves them, and sets the Gi
   expect(rows()).toEqual([['新 Issue', '仅 @', 1], ['新 PR', '仅 @', 1], ['评论', '仅 @', 1], ['默认分支的 CI', '不接收', 0]])
   expect(field<HTMLSelectElement>('新 Issue · 名单外 · 点名智能体').value).toBe('ignore')
   await click(zh.save)
-  expect(server.settings.policy.sources.feishu!.bots).toEqual([{ id: 'cli_reviewer', name: '评审机器人' }])
+  expect(server.settings.policy.sources.feishu!.bots).toEqual([{ id: 'ou_reviewer', name: '评审机器人' }])
   expect(server.settings.policy.sources.github!.bots).toEqual([{ id: 'dependabot[bot]' }])
 })
 

@@ -84,6 +84,9 @@ export class Engine {
     }
   }
 
+  /** Retain unjudged candidates across a failed main Session turn. */
+  deferDelivered(): void { this.repo.atomic(() => this.evals.deferDelivered()) }
+
   // The main Session
 
   /** The candidate of the Eval that holds a Trigger, as its assessor sees it; undefined while no Eval holds it. */

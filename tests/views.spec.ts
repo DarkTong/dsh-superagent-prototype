@@ -167,6 +167,11 @@ it('lists an Eval past its deadline, and as dsh-superagent\'s own errors only pa
   const health = { relay: error('relay failing'), reply: error('reply failing'), feishu: error('socket closed'),
     history: error('read failed'),
     'sync:feishu': error('sync failed'), evals: error('unavailable'), launch: { state: 'ready' as const, detail: '' } }
+  // A pending card has not started consuming its deadline yet.
+  expect(problems(host, health).some(item => item.kind === 'eval-overdue')).toBe(false)
+  const thread = store.threads.get('github:1')!
+  thread.evaluating!.delivered = evaluating.startedAt
+  store.threads.save(thread)
   const found = problems(host, health)
   expect(found).toContainEqual({ kind: 'eval-overdue', thread: expect.objectContaining({ key: 'github:1', stage: 'evaluating' }) })
   // Effects are dsh-superagent's own; a Source shows its parts and its Policy sync, and the Evals are listed one by one.

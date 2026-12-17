@@ -337,6 +337,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |
+| `src/app/fixed-assessment.ts` | Strict, source-scoped Feishu card decisions after admission, with report deduplication |
+| `src/app/model-recovery.ts` | Main session model health, durable recovery and bounded retries |
+| `src/model-fallbacks.ts` | Shared default route ordering and model identity |
 | `src/app/assessment.ts` | The MasterAssessor, the assessment schema and the window `orchestrator_eval` answers |
 | `src/app/execution-environment.ts` | The execution environment: its variables, a Ticket's values, the directory root and the lines of the prompt section, which `src/app/prompts.ts` fills into its template |
 | `src/app/source-context.ts` | `sourceContextOf`: each Source kind's `SourceContext` |
@@ -440,6 +443,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/followups.spec.ts` | A person's follow-up on a Ticket's Thread: its notice to the main Session, the tools that act on it, what a burst costs; a worker's hand-back and context follow, and the main Session's note |
 | `tests/health.spec.ts` | One health entry per part, each cleared by its own next success |
 | `tests/delivery.spec.ts` | `AgentDelivery` |
+| `tests/p1-recovery.spec.ts` | Fixed Feishu admission, per-trigger review, model fallback, recovery and isolated application of model settings |
 | `tests/rate-limit.spec.ts` | Worker cooldowns, provider vetoes, restart recovery, slot release and retry limits |
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
@@ -504,6 +508,18 @@ Read caches use bounded in-memory `TextCache` instances and are lost on restart.
 Nothing deletes old records yet, so these grow without bound: the `trigger`, `disposition` and `decision` rows; ended Tickets and their Threads; the outbox's receipts; and in `kv`, every saved settings revision and prompt version, the prompt revisions each Session worked under, and the Sources' records per Thread and per Issue or pull request.
 
 `SCHEMA_VERSION` only increases. A database of a newer version refuses to start; `src/app/migration.ts` upgrades a database of the pre-release schema 10 once, at start, and refuses an older one.
+
+## Assessment during a model outage
+
+Each main Session keeps its own selected model. Saving the assessment model sets the default for a new Session. Applying it to the current Session requires an idle agent. Neither operation updates the DSH global model or changes an existing worker's selection.
+
+The optional `eval.fallbackModels` array contains up to eight distinct provider and model pairs in priority order. An empty array disables switching. With no list, the example provider tries `example-first`, `example-second`, then `example-third`, omitting the current route. Other providers have no implicit alternatives. A configured cross-provider route may receive the Session's context.
+
+After a model error ends a turn, the host returns unresolved delivered candidates to their Threads for a fresh admission check. Pending cards consume no deadline. The host skips routes already tried in this incident and switches only while idle. If no route remains, quota, credential and model errors wait for operator action. A rate limit permits at most three retries with a minimum delay of 30, 60 and 120 seconds respectively, respecting longer provider delays and retry vetoes. Transport errors use 5, 15 and 60 seconds. Cancellation, refusal and ordinary tool errors do not trigger a model change. One pending candidate tests recovery. A successful turn closes the incident and the selected route stays active. The overview shows the last 20 recovered incidents.
+
+Single, unaddressed Feishu reports may be evaluated directly after the normal admission gate. Only the supported autorun rule template and the silent Crash rule qualify. Ambiguous cards, rule conflicts and ordinary conversations go to the main Session. The FPS threshold comes from the active rule. Existing report numbers including the current CL prevent duplicate tickets. Missing private Crash delivery settings produce an unavailable decision. Observe mode only records a proposal.
+
+The overview lists unresolved messages individually, including older messages from the same Thread. Batch review previews up to 200 selections. A changed policy version requires a fresh preview. Messages already handled, dismissed or queued are skipped. Re-evaluation runs admission again.
 
 ## Model-facing interfaces
 

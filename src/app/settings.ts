@@ -163,6 +163,12 @@ export class Settings {
       try { await resolveRoleModel(this.host.context, model) }
       catch (error) { throw new UserError('modelUnavailable', { block, error: error instanceof Error ? error.message : String(error) }) }
     }
+    if (block === 'eval' && JSON.stringify(candidate.eval.fallbackModels) !== JSON.stringify(current.eval.fallbackModels)) {
+      for (const alternative of candidate.eval.fallbackModels ?? []) {
+        try { await resolveRoleModel(this.host.context, alternative) }
+        catch { throw new UserError('modelUnavailable', { block, error: alternative.provider + '/' + alternative.model }) }
+      }
+    }
     rules.guard?.(current, candidate, origin)
     const bot = setupChanged(current, candidate) ? await this.host.setup.checkAccounts(block, candidate) : undefined
     if (block === 'source:feishu' && candidate.sources.feishu?.enabled) {

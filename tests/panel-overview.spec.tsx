@@ -6,13 +6,13 @@ import { usePanel, mount, remount, all, find, tab, click, text } from './fixture
 import { server, droppedReply, threadSummary } from './fixtures/panel-server.ts'
 
 usePanel()
-it('leads the overview with the pending Tickets, then problems, the last day and the Executor, each linking to its stage', async () => {
+it('leads the overview with pending Tickets, then unresolved evaluations and system problems, the last day and the Executor, each linking to its stage', async () => {
   await mount()
   expect(tab(zh['tab.overview']).getAttribute('aria-selected')).toBe('true')
   expect(all('[role="tab"]').map(tab => tab.textContent)).toEqual(['概览', '来源', '触发', '评估', '执行', '设置'])
-  expect(all('.dt-section-title').map(title => title.textContent)).toEqual(['待处理工单2', '系统问题2', '过去 24 小时详情 ›', '执行器详情 ›'])
+  expect(all('.dt-section-title').map(title => title.textContent)).toEqual(['待处理工单2', '评估未完成1', '系统问题1', '过去 24 小时详情 ›', '执行器详情 ›'])
   expect(all('.dt-cards .dt-ticket-stage').map(item => item.textContent)).toEqual(['待回答', '待处理失败'])
-  expect(all('.dt-cards .dt-att-what').map(item => item.textContent)).toEqual(['飞书 来源异常', '评估未完成：这个文案好奇怪'])
+  expect(all('.dt-cards .dt-att-what').map(item => item.textContent)).toEqual(['评估未完成：这个文案好奇怪', '飞书 来源异常'])
   // Actions sit below the title and Threads, apart from the stage, each with its icon.
   expect(all('.dt-ticket').every(row => row.querySelector('.dt-ticket-stage button, .dt-ticket-stage a') === null
     && [...row.querySelectorAll('.dt-ticket-actions button, .dt-ticket-actions a')].every(action => action.querySelector('svg')))).toBe(true)
@@ -33,6 +33,18 @@ it('re-evaluates or dismisses an unjudged Eval from the problem list', async () 
   await click(zh.dismiss)
   expect(server.requests.some(request => request.path === 'decisions/u1/dismiss' && request.method === 'POST')).toBe(true)
   expect(server.requests.filter(request => request.path === 'overview').length).toBeGreaterThan(2)
+})
+
+it('previews the exact selected messages before submitting a versioned batch', async () => {
+  await mount()
+  const writes = () => server.requests.filter(request => request.path === 'evaluations/review')
+  await click(all('input[type=checkbox]')[0]!)
+  await click(zh.batchReview + ' (1)')
+  expect(text()).toContain(zh.predictModel)
+  expect(writes()).toHaveLength(0)
+  await click(zh.batchRetry)
+  expect(writes()).toMatchObject([{ method: 'POST', body: { action: 'retry', policyVersion: 'abcdef1234567890',
+    items: [{ triggerId: 'e3', decisionId: 'u1' }] } }])
 })
 
 it('opens the Thread of an unjudged Eval at its Trigger from the problem list', async () => {
@@ -125,7 +137,7 @@ it('words a refused retry in the interface language by its code', async () => {
 
 it('shows the overview in English', async () => {
   await mount(en)
-  expect(all('.dt-section-title').map(title => title.textContent)).toEqual([`${en.pendingTickets}2`, `${en.problems}2`,
+  expect(all('.dt-section-title').map(title => title.textContent)).toEqual([`${en.pendingTickets}2`, `${en.outstandingReviews}1`, `${en.problems}1`,
     `${en.lastDay}${en.details}`, `${en['term.executor']}${en.details}`])
   expect(all('.dt-cards .dt-ticket-stage').map(item => item.textContent)).toEqual([en['stage.answer'], en['stage.failed']])
   expect(all('.dt-stat-label').map(label => label.textContent)).toEqual([en.flowReceivedLabel, en.flowFilteredLabel, en.flowJudgedLabel,
@@ -135,7 +147,7 @@ it('shows the overview in English', async () => {
 it('lists the unavailable Evals one by one, without the health entry that counts them as a failure of dsh-superagent', async () => {
   server.health.evals = { state: 'error', detail: '1 Eval(s) unavailable in the last hour without a later judgement' }
   await mount()
-  expect(all('.dt-cards .dt-att-what').map(item => item.textContent)).toEqual(['飞书 来源异常', '评估未完成：这个文案好奇怪'])
+  expect(all('.dt-cards .dt-att-what').map(item => item.textContent)).toEqual(['评估未完成：这个文案好奇怪', '飞书 来源异常'])
   expect(text()).not.toContain(zh['health.evals'])
 })
 
@@ -149,7 +161,7 @@ it('says when no Source is on, an Eval is past its deadline or a message keeps f
   await mount()
   const titles = () => all('.dt-cards .dt-att-what').map(item => item.textContent)
   // The Feishu Source is off, so its error is no problem any more.
-  expect(titles()).toEqual([zh.problemNoSource, '评估超时未决定：#9 迟迟未决', '评估未完成：这个文案好奇怪', 'GitHub 回复发送失败（已重试 4 次）'])
+  expect(titles()).toEqual(['评估未完成：这个文案好奇怪', zh.problemNoSource, '评估超时未决定：#9 迟迟未决', 'GitHub 回复发送失败（已重试 4 次）'])
   expect(text()).toContain('HTTP 502 from GitHub')
   await click(zh.actionOpenSources)
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['settingsGroup.source'])
