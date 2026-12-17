@@ -13,6 +13,8 @@ const EventSchema = z.object({ message_id: z.string(), chat_id: z.string(), chat
   mentions: z.array(z.object({ id: z.string(), key: z.string().optional(), name: z.string().optional() })).default([]),
   root_id: z.string().optional(), parent_id: z.string().optional(), thread_id: z.string().optional(), message_app_link: z.url().optional() })
 export type FeishuEvent = z.infer<typeof EventSchema>
+/** The live stream and history pages may both supply this stub before the card body is readable. */
+export const cardPlaceholder = (content?: string): boolean => !!content && /请升级至最新版本客户端[，, ]*以查看内容/.test(content)
 export const feishuThreadId = (chatId: string, rootId: string | undefined, messageId: string): string => `${chatId}:${rootId ?? messageId}`
 /** Deterministic trigger ID for a Feishu message; every read path for this message produces the same ID. */
 export const feishuTriggerId = (messageId: string): string => key('feishu', messageId)
@@ -31,6 +33,8 @@ export function feishuTime(value: string): string {
 export function feishuTrigger(input: unknown, botId: string, botAppId: string): Trigger | undefined {
   const event = EventSchema.parse(input)
   if (event.sender_id === botId || event.sender_id === botAppId) return
+  // Leave the id available for history backfill, which can resolve the bot identity and render the card.
+  if (event.sender_type === 'bot' && cardPlaceholder(event.content)) return
   const direct = event.chat_type === 'p2p'
   const mentioned = event.mentions.some(mention => mention.id === botId || mention.id === botAppId)
   const thread = feishuThreadId(event.chat_id, event.root_id, event.message_id)
@@ -71,11 +75,45 @@ export function historyText(message: HistoricalMessage): string {
   const plain = content && typeof content === 'object' && 'text' in content && typeof content.text === 'string' ? content.text : undefined
   return typeof content === 'string' ? content : plain ?? JSON.stringify(content)
 }
+/**
+ * A message from `im +messages-mget`, the only read that renders interactive cards and reports the bot's `open_bot_id`.
+ * The history list endpoint degrades cards to a client-upgrade placeholder and identifies apps by `app_id` alone.
+ */
+export const MgetMessageSchema = z.looseObject({
+  message_id: z.string(), chat_id: z.string(), create_time: z.string(),
+  root_id: z.string().optional(), parent_id: z.string().optional(), thread_id: z.string().optional(),
+  deleted: z.boolean().optional(), message_app_link: z.string().optional(), content: z.string().optional(),
+  sender: z.looseObject({ id: z.string().default(''), name: z.string().optional(), open_bot_id: z.string().optional(), sender_type: z.string() }),
+})
+export type MgetMessage = z.infer<typeof MgetMessageSchema>
+/** One `+messages-mget` response; items are validated individually so an unreadable item is skipped alone. */
+export const MgetPageSchema = z.looseObject({ messages: z.array(z.unknown()).default([]) })
 export function historyEvent(message: HistoricalMessage, chatId: string, direct: boolean): unknown {
   return { message_id: message.message_id, chat_id: chatId, chat_type: direct ? 'p2p' : 'group', create_time: message.create_time,
     sender_id: message.sender.id, sender_type: message.sender.sender_type === 'user' ? 'user' : 'bot', content: historyText(message),
     mentions: message.mentions ?? [], root_id: message.root_id, parent_id: message.parent_id, thread_id: message.thread_id,
     message_app_link: message.message_app_link }
+}
+/**
+ * Merges an `+messages-mget` record over its history-list counterpart: the mget record supplies the rendered content and the
+ * bot's `open_bot_id`, while the list record keeps its epoch `create_time` and the flags only it carries.
+ */
+export function mgetEvent(listed: HistoricalMessage, full: MgetMessage, chatId: string, direct: boolean): unknown {
+  return { message_id: listed.message_id, chat_id: chatId, chat_type: direct ? 'p2p' : 'group',
+    create_time: listed.create_time, deleted: listed.deleted,
+    sender_id: full.sender.sender_type === 'user' ? full.sender.id : full.sender.open_bot_id ?? full.sender.id,
+    sender_type: full.sender.sender_type === 'user' ? 'user' : 'bot',
+    content: full.content !== undefined ? historyCardText(full.content) : historyText(listed),
+    mentions: listed.mentions ?? [], root_id: listed.root_id ?? full.root_id, parent_id: listed.parent_id ?? full.parent_id,
+    thread_id: listed.thread_id ?? full.thread_id, message_app_link: listed.message_app_link ?? full.message_app_link }
+}
+/** Reads mget content: a rendered card arrives as `<card ...>` markdown, everything else as JSON or plain text. */
+function historyCardText(content: string): string {
+  if (content.startsWith('<card')) return content
+  try {
+    const parsed: unknown = JSON.parse(content)
+    return parsed && typeof parsed === 'object' && 'text' in parsed && typeof parsed.text === 'string' ? parsed.text : JSON.stringify(parsed)
+  } catch { return content }
 }
 /**
  * Adapts a topic-page message into the live-event schema, falling back to `root` when Feishu omits `root_id` on replies;

@@ -113,16 +113,20 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
 }
 /** Character limits for inline assignment and trigger text in worker messages; longer text is read via its resource. */
 const ASSIGNMENT_CHARS = 1500, TRIGGER_CHARS = 600
+/** Card bodies carry their own structured fields (dedupe keys, links) anywhere in the text, so they are not truncated. */
+const CARD_BODY = /^<card[\s>][\s\S]*<\/card>$/
 /** Returns `text` up to `limit` characters, or a truncated preview with total character count and the resource path to read the full text. */
 const capped = (text: string, limit: number, read: string) =>
   text.length <= limit ? { text } : { text: `${text.slice(0, limit)}…`, chars: text.length, read }
+/** Returns the trigger text inline, untruncated for card bodies and capped otherwise. */
+const triggerText = (text: string, read: string) => (CARD_BODY.test(text.trim()) ? { text } : capped(text, TRIGGER_CHARS, read))
 /**
- * Formats a Trigger for worker delivery: author, thread, timestamp, text up to `TRIGGER_CHARS`, source message link,
- * optional routing note, and a preview of the replied-to message when the worker has not yet seen it.
+ * Formats a Trigger for worker delivery: author, thread, timestamp, text (card bodies in full, others up to `TRIGGER_CHARS`),
+ * source message link, optional routing note, and a preview of the replied-to message when the worker has not yet seen it.
  */
 export function triggerMessage(trigger: Trigger, link: { source_url?: string; source_url_read?: string }, note?: string, repliesTo?: Trigger) {
   return { trigger_id: trigger.id, from: trigger.actor.id, thread: threadKey(trigger.threads[0]!), at: trigger.at,
-    ...capped(trigger.text, TRIGGER_CHARS, `trigger/${trigger.id}`), ...link, ...(note ? { routing_note: note } : {}),
+    ...triggerText(trigger.text, `trigger/${trigger.id}`), ...link, ...(note ? { routing_note: note } : {}),
     ...(repliesTo ? { replies_to: { trigger_id: repliesTo.id, preview: repliesTo.text.replace(/\s+/g, ' ').slice(0, 160) } } : {}) }
 }
 /** Formats a peer trigger from the ticket's acceptance batch with author, timestamp, 160-character preview, and read resource path. */

@@ -6,15 +6,34 @@ import { z } from 'zod'
 import { threadKey, type Thread, type Trigger } from '../core/index.ts'
 import { feishuChatLink } from './feishu-channel.ts'
 import type { FeishuBot } from '../deployment.ts'
-import { validItems, type Tally } from '../infra/commands.ts'
+import { validItems, type Commands, type Tally } from '../infra/commands.ts'
 import { launchable } from '../infra/platform.ts'
 import { readFeishu, type FeishuRef } from './feishu-read.ts'
-import { feishuRef, feishuTime, feishuTrigger, HistoricalMessageSchema, historyEvent, HistoryPageSchema, SOURCE, topicEvent }
-  from './feishu-trigger.ts'
+import { cardPlaceholder, feishuRef, feishuTime, feishuTrigger, feishuTriggerId, HistoricalMessageSchema, historyEvent, HistoryPageSchema, MgetMessageSchema,
+  MgetPageSchema, mgetEvent, SOURCE, topicEvent, type MgetMessage } from './feishu-trigger.ts'
 import { health, type SourceContext } from './host.ts'
 import { KV } from '../kv.ts'
 import { cursorAt, POLL_HORIZON_MS, polled, pollThreads as pollEach } from './poll.ts'
 import type { FeishuConfig } from './feishu.ts'
+
+/** How many message IDs one `+messages-mget` call accepts; history pages are read at this size so each page fits one call. */
+export const MGET_BATCH = 50
+
+/**
+ * Reads rendered bodies and bot `open_bot_id`s for `ids` via `+messages-mget`. The history list endpoint degrades interactive
+ * cards to a client-upgrade placeholder and identifies apps by `app_id`, which Policy cannot match against its bot list.
+ * A failed batch must leave the history cursor in place. Storing the placeholder would consume the real message ID.
+ */
+async function messageDetails(commands: Commands, ids: string[]): Promise<Map<string, MgetMessage>> {
+  const found = new Map<string, MgetMessage>()
+  for (let at = 0; at < ids.length; at += MGET_BATCH) {
+    const batch = ids.slice(at, at + MGET_BATCH)
+    if (!batch.length) continue
+    const page = MgetPageSchema.parse(await commands.lark(['im', '+messages-mget', '--message-ids', batch.join(','), '--no-reactions']))
+    for (const message of validItems(MgetMessageSchema, page.messages, { skipped: 0 })) found.set(message.message_id, message)
+  }
+  return found
+}
 
 export const runFeishu = (ctx: SourceContext, signal: AbortSignal): Promise<unknown> =>
   Promise.allSettled([watch, backfillLoop, chatNamesLoop].map(loop => loop(ctx, signal)))
@@ -173,6 +192,7 @@ export async function backfillChat(ctx: SourceContext, chatId: string, direct: b
   const commands = ctx.commands.withSignal(signal)
   const topicsKey = KV.feishu.topics(chatId)
   const topics = { ...ctx.state.get(topicsKey) }
+  let incomplete: Error | undefined
   const scan = async (kind: 'chat' | 'thread', id: string): Promise<void> => {
     let page: string | undefined
     const pages = new Set<string>()
@@ -183,13 +203,36 @@ export async function backfillChat(ctx: SourceContext, chatId: string, direct: b
         sort_type: 'ByCreateTimeAsc', page_size: 50, ...(page ? { page_token: page } : {}) }
       const request = ['api', 'GET', '/open-apis/im/v1/messages', '--params', JSON.stringify(parameters)]
       const result = HistoryPageSchema.parse(await commands.lark(request))
-      for (const message of validItems(HistoricalMessageSchema, result.items, tally)) {
+      const listed = validItems(HistoricalMessageSchema, result.items, tally)
+      const needsDetails = (message: typeof listed[number]) => message.msg_type === 'interactive'
+        || cardPlaceholder(message.body?.content)
+        || (['app', 'bot'].includes(message.sender.sender_type) && !message.sender.id.startsWith('ou_'))
+      const pending = listed.filter(message => !message.deleted && message.sender.id !== bot(ctx).appId
+        && message.sender.id !== bot(ctx).botId && needsDetails(message) && !ctx.triggers.get(feishuTriggerId(message.message_id)))
+      const ids = new Set(pending.map(message => message.message_id))
+      // Keep taking readable messages even when one card is unavailable. Retry the window before advancing its cursor.
+      const details = await messageDetails(commands, [...ids]).catch(error => {
+        if (signal.aborted) throw error
+        incomplete ??= error instanceof Error ? error : new Error(String(error))
+        return new Map<string, MgetMessage>()
+      })
+      for (const message of listed) {
         const outside = message.chat_id !== chatId || (kind === 'thread' && message.thread_id !== id)
         if (outside) throw new Error('Feishu history returned a message outside the requested chat or thread')
         if (message.deleted) continue
         const at = feishuTime(message.create_time)
         if (message.thread_id && !(Date.parse(topics[message.thread_id] ?? '') >= Date.parse(at))) topics[message.thread_id] = at
-        const trigger = feishuTrigger(historyEvent(message, chatId, direct), bot(ctx).botId, bot(ctx).appId)
+        if (needsDetails(message) && !ids.has(message.message_id)) continue
+        const full = ids.has(message.message_id) ? details.get(message.message_id) : undefined
+        if (full && full.chat_id !== chatId) throw new Error('Feishu details returned a message outside the requested chat')
+        if (full?.deleted) continue
+        if (ids.has(message.message_id) && (!full || !full.content?.trim() || cardPlaceholder(full.content)
+          || (full.sender.sender_type !== 'user' && !full.sender.open_bot_id && !full.sender.id.startsWith('ou_')))) {
+          incomplete ??= new Error(`Incomplete Feishu details for ${message.message_id}; retrying history`)
+          continue
+        }
+        const event = full ? mgetEvent(message, full, chatId, direct) : historyEvent(message, chatId, direct)
+        const trigger = feishuTrigger(event, bot(ctx).botId, bot(ctx).appId)
         if (trigger) await receive(ctx, trigger)
       }
       const stuck = result.has_more && (!result.page_token || pages.has(result.page_token))
@@ -208,6 +251,7 @@ export async function backfillChat(ctx: SourceContext, chatId: string, direct: b
   ctx.state.set(topicsKey, topics)
   for (const id of Object.keys(topics)) await scan('thread', id)
   ctx.state.set(topicsKey, topics)
+  if (incomplete) throw incomplete
 }
 
 /** Resolves the retained source message reference for polling a subscribed thread. */

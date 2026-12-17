@@ -913,7 +913,9 @@ describe('the Executor\'s parts', () => {
     expect(JSON.parse(inputMessage({ id: 'i1', kind: 'trigger', triggerId: 'tr2', at: '' }, card)!)).toEqual(card)
     expect(JSON.parse(inputMessage({ id: 'i1', kind: 'trigger', triggerId: 'gone', at: '' })!)).toEqual({ trigger_id: 'gone', read: 'trigger/gone' })
     expect(inputMessage({ id: 'i2', kind: 'text', at: '', text: 'Please also update the docs' })).toBe('Please also update the docs')
-    // A Policy change says what it means for the ticket, without version hashes.
+    // A card body carries its own fields (dedupe keys, links), so it is delivered whole however long it is.
+    const long = { ...asked, id: 'tr3', text: `<card title="报告">\n${'指标 '.repeat(400)}报告编号: 1234567/240101\n</card>` }
+    expect(triggerMessage(long, {})).toEqual({ trigger_id: 'tr3', from: 'ou_a', thread: 'feishu:oc:om_1', at: long.at, text: long.text })    // A Policy change says what it means for the ticket, without version hashes.
     const changed = inputMessage({ id: 'i3', kind: 'policy-changed', at: '', from: 'v1', to: 'v2', effect: { requesterAllowed: false,
       requester: { source: 'github', id: 'ci-bot' },
       rules: [{ id: 'copy', name: 'Copy fixes', change: 'changed', instruction: 'Fix typos only.' }, { id: 'visual', name: 'Visual', change: 'disabled' }] } })!

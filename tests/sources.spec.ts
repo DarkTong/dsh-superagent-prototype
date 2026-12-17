@@ -236,6 +236,38 @@ describe('feishu source', () => {
     await expect(recover()).rejects.toThrow('did not advance')
     h.store.close()
   })
+  it('reads a backfilled card through mget, so its rendered body and bot open_id reach the Trigger', async () => {
+    const h = host()
+    vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+    const listed = { message_id: 'om_card', chat_id: 'oc_team', create_time: String(Date.now() - 1000),
+      sender: { id: 'cli_app', sender_type: 'app' }, body: { content: '{"title":"报告","elements":[[{"tag":"text","text":"请升级至最新版本客户端，以查看内容"}]]}' } }
+    const readable = { ...listed, message_id: 'om_plain', sender: { id: MEMBER, sender_type: 'user' }, body: { content: '普通消息' } }
+    expect(feishuTrigger({ ...listed, chat_type: 'group', sender_id: 'ou_autorun', sender_type: 'bot', content: listed.body.content }, 'ou_bot', 'cli_bot')).toBeUndefined()
+    let attempt = 0
+    const lark = vi.spyOn(h.commands, 'lark').mockImplementation(async args => {
+      if (args[0] === 'api') return { has_more: false, items: [listed, readable] }
+      if (++attempt === 1) throw new Error('temporary mget failure')
+      if (attempt === 2) return { messages: [] }
+      // The list endpoint reports only `app_id`; mget adds the bot's `open_bot_id` and renders the card.
+      return { messages: [{ message_id: 'om_card', chat_id: 'oc_team', create_time: '2026-11-16 20:08',
+        content: '<card title="报告">\n平均帧率 113.4帧/s（ ↑1.00）\n</card>',
+        sender: { id: 'cli_app', id_type: 'app_id', open_bot_id: 'ou_autorun', sender_type: 'app' } }] }
+    })
+    const retry = () => backfillChat(h, 'oc_team', false, new Date(Date.now() - 60_000).toISOString(), new Date().toISOString(), new AbortController().signal)
+    await expect(retry()).rejects.toThrow('temporary mget failure')
+    expect(h.store.triggers.get(feishuTriggerId('om_plain'))?.text).toBe('普通消息')
+    await expect(retry()).rejects.toThrow('Incomplete Feishu details')
+    expect(h.store.triggers.get(feishuTriggerId('om_card'))).toBeUndefined()
+    await retry()
+    const trigger = h.store.triggers.get(feishuTriggerId('om_card'))!
+    expect(trigger.actor.id).toBe('ou_autorun')
+    expect(trigger.text).toContain('平均帧率')
+    expect(trigger.text).not.toContain('请升级至最新版本客户端')
+    // The epoch create_time of the list page is kept, not mget's formatted one.
+    expect(trigger.at).toBe(new Date(Number(listed.create_time)).toISOString())
+    expect(lark.mock.calls.some(call => call[0][0] === 'im' && call[0][1] === '+messages-mget')).toBe(true)
+    h.store.close()
+  })
   it('stops reading a polled topic at the first message it knew, once the topic\'s first poll ran', async () => {
     const h = host()
     const source = feishuTrigger({ message_id: 'om_root', chat_id: 'oc_1', chat_type: 'group', sender_id: MEMBER, sender_type: 'user',
@@ -1071,6 +1103,28 @@ describe('feishu event consumer', () => {
    * and `flaky` exits after its first ready. It records each run and the PID of the latest.
    */
   function cli(mode: 'never' | 'warn' | 'ready' | 'flaky' | 'events' | 'late'): string {
+    if (process.platform === 'win32') {
+      const script = join(dir, 'consumer.cjs'), wrapper = join(dir, 'lark-bot.cmd')
+      writeFileSync(wrapper, `"${process.execPath}" "${script}" %*\r\n`)
+      writeFileSync(script, `
+        const fs = require('node:fs')
+        if (process.argv[2] !== 'event') { console.log('{"ok":true,"data":{}}'); process.exit(0) }
+        process.chdir(__dirname)
+        const mode = '${mode}'
+        const n = fs.existsSync('runs') ? Number(fs.readFileSync('runs')) + 1 : 1
+        fs.writeFileSync('pid', String(process.pid))
+        fs.writeFileSync('runs', String(n))
+        if (mode !== 'never') console.error('[event] ready')
+        if (mode === 'warn') console.error('WARN the connection was reset')
+        if (mode === 'flaky' && n === 1) process.exit(1)
+        if (mode === 'events' || mode === 'late') setTimeout(() => {
+          process.stdout.write(fs.readFileSync('events'))
+          fs.writeFileSync('printed', '')
+        }, mode === 'late' ? 1000 : 0)
+        setTimeout(() => {}, 60000)
+      `)
+      return wrapper
+    }
     const path = join(dir, 'lark-bot')
     writeFileSync(path, `#!/bin/sh
   [ "$1" = event ] || { echo '{"ok":true,"data":{}}'; exit 0; }
