@@ -21,7 +21,12 @@ function load(name: string) {
   if (!match) throw new Error(`Invalid packaged skill: ${path}`)
   return { name: match[1]!, description: match[2]!, content: match[3]!, path }
 }
-export const bundledSkills = { feishu: load('feishu'), github: load('github') }
+/** The Source kinds that ship a bundled skill, by the name a prompt part and a Session register them under. */
+export const SKILL_SOURCES = ['feishu', 'github', 'gongfeng'] as const
+export type SkillSource = typeof SKILL_SOURCES[number]
+export const bundledSkills = Object.fromEntries(SKILL_SOURCES.map(name => [name, load(name)])) as Record<SkillSource, ReturnType<typeof load>>
+/** The bundled skill a name names, or undefined for a team skill. */
+export const bundledSkill = (name: string) => (SKILL_SOURCES as readonly string[]).includes(name) ? bundledSkills[name as SkillSource] : undefined
 /**
  * Loads a built-in prompt file (`prompts/<name>.md`). Source `.md` files are written one sentence per line for
  * readable diffs; `promptFile` joins lines within each paragraph with spaces while keeping blank-line paragraph breaks.

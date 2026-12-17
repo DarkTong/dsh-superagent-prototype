@@ -51,15 +51,27 @@ export const GithubAccountsSchema = z.object({
   cli: z.string().trim().default(''),
 })
 export const FeishuBotSchema = z.object({ cli: z.string().trim().default('') })
+/** 工蜂 stores a project by its full path, with subgroups; the CLI resolves each to the numeric id Threads are keyed by. */
+export const GongfengProjectPath = z.string().trim().regex(/^[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)+$/, 'group/project')
+/** The account fields a 工蜂 Source's setup reads; a Source may extend it with settings of its own. */
+export const GongfengAccountsSchema = z.object({
+  cli: z.string().trim().default(''),
+  projects: z.array(GongfengProjectPath).default([]),
+})
 /** Source configuration keys that affect deployment setup and trigger a restart when changed. */
-export const SETUP_FIELDS: Readonly<Record<string, readonly string[]>> = { github: Object.keys(GithubAccountsSchema.shape), feishu: Object.keys(FeishuBotSchema.shape) }
+export const SETUP_FIELDS: Readonly<Record<string, readonly string[]>> = { github: Object.keys(GithubAccountsSchema.shape), feishu: Object.keys(FeishuBotSchema.shape),
+  gongfeng: Object.keys(GongfengAccountsSchema.shape) }
 
 export interface Deployment extends Machine {
   repository: string
   github: { cli: string; login: string; noreply: string }
   feishu?: FeishuBot
+  gongfeng?: GongfengAccount
 }
 export interface FeishuBot { cli: string; appId: string; brand: 'feishu' | 'lark'; botId: string; name: string }
+/** The agent's 工蜂 account, read from its CLI, and each configured project resolved to the id its Threads are keyed by. */
+export interface GongfengAccount { cli: string; login: string; id: number; email?: string; projects: GongfengProject[] }
+export interface GongfengProject { path: string; id: number }
 
 /** Resolve a command name or absolute path to an executable file, ignoring the worker shim directory. Windows appends each `PATHEXT` suffix because `gh` is `gh.exe` and `lark-cli` is `lark-cli.cmd`. */
 export function executable(name: string, path: string, exclude?: string): string {
@@ -139,4 +151,36 @@ export async function resolveFeishuBot(machine: Machine, feishu: unknown, probe:
   const info = parsed(BotInfo, (await run('api', 'GET', '/open-apis/bot/v3/info', '--as', 'bot', '--format', 'ndjson')).split('\n')[0] ?? '')
   if (!info) return fail(new SetupError('feishuNoBot'))
   return { cli, appId: status.appId, brand: status.brand, botId: info.bot.open_id, name: info.bot.app_name }
+}
+
+const GongfengUser = z.object({ id: z.number().int().positive(), username: z.string().min(1), email: z.string().min(1).optional() })
+const GongfengProjectReply = z.object({ id: z.number().int().positive(), path_with_namespace: z.string().optional(), path: z.string().optional() })
+/**
+ * Verify the agent's 工蜂 CLI, read the account it acts as, and resolve each configured project to its numeric id.
+ * The CLI answers `/api/v3` paths, so this reads the same way the GitHub probe reads `gh api`.
+ */
+export async function resolveGongfeng(machine: Machine, gongfeng: unknown, probe: Probe, path = process.env.PATH ?? ''): Promise<GongfengAccount | undefined> {
+  // The Source stores each project with its own settings, so its rows are read here as the paths setup resolves.
+  const stored = (gongfeng ?? {}) as { cli?: unknown; projects?: unknown }
+  const paths = (Array.isArray(stored.projects) ? stored.projects : [])
+    .flatMap(item => typeof item === 'string' ? [item] : item && typeof item === 'object' && 'path' in item ? [String((item as { path: unknown }).path)] : [])
+  const { cli: name, projects } = GongfengAccountsSchema.parse({ cli: stored.cli, projects: paths })
+  if (!name) return undefined
+  const fail = (error: unknown): never => { throw error instanceof SetupError ? error : new SetupError('gongfengCliFailed', { output: reason(error) }) }
+  let cli = ''
+  try { cli = executable(name, path, workerBin(machine.stateDir)) } catch (error) { fail(error) }
+  // 工蜂 is reached only through its MCP gateway, so every probe is one of its tools rather than a REST path.
+  const tool = (name: string, args: Record<string, unknown> = {}): Promise<string> =>
+    probe([cli, 'call', name, JSON.stringify(args)]).catch(fail)
+  const user = parsed(GongfengUser, await tool('get_current_user'))
+  if (!user) return fail(new SetupError('gongfengSignedOut'))
+  const resolved: GongfengProject[] = []
+  for (const project of projects) {
+    const reply = parsed(GongfengProjectReply, await tool('get_project_detail', { project_id: project }).catch((error: unknown) => {
+      throw new SetupError('gongfengProjectUnreadable', { account: user.username, project, output: reason(error) })
+    }))
+    if (!reply) return fail(new SetupError('gongfengProjectUnreported', { account: user.username, project }))
+    resolved.push({ path: project, id: reply.id })
+  }
+  return { cli, login: user.username, id: user.id, ...user.email ? { email: user.email } : {}, projects: resolved }
 }

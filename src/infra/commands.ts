@@ -116,4 +116,42 @@ export class Commands {
   }
   /** Runs `git` on PATH using the agent's isolated git environment and credential helper. */
   async git(args: string[], cwd: string): Promise<string> { return this.run('git', args, cwd) }
+  /**
+   * Calls one 工蜂 MCP tool through the agent's 工蜂 CLI and parses the JSON it prints.
+   * 工蜂 exposes no REST token the agent may use (the personal token page forbids AI use), so every read and write goes
+   * through the MCP gateway; the CLI carries the OAuth token and the tool contract stays `gongfeng-mcp call <tool> <json>`.
+   * @throws CliError when the tool fails or the gateway refuses the call.
+   */
+  /** Calls one 工蜂 MCP tool and parses its JSON answer against `schema`. */
+  async gongfeng<T>(schema: z.ZodType<T>, tool: string, args: Record<string, unknown> = {}): Promise<T> {
+    return schema.parse(JSON.parse(await this.gongfengText(tool, args)))
+  }
+  /** Calls one 工蜂 MCP tool and returns the exact text the CLI printed. */
+  async gongfengText(tool: string, args: Record<string, unknown> = {}): Promise<string> {
+    return this.run(this.gongfengCli(), ['call', this.gongfengTool(tool), JSON.stringify(args)])
+  }
+  private gongfengCli(): string {
+    const gongfeng = this.deployment.gongfeng
+    if (!gongfeng) throw new Error('The 工蜂 Source has no working CLI')
+    return gongfeng.cli
+  }
+  /**
+   * Reads every page of a 工蜂 MCP list tool by asking for the next page until one comes back short.
+   * 工蜂 caps a page at 100, and its tools answer an empty list or an object with a `message` when there is nothing to read.
+   */
+  async gongfengPages<T>(item: z.ZodType<T>, tool: string, args: Record<string, unknown> = {}, tally?: Tally, maxPages = 20, perPage = 100): Promise<T[]> {
+    const items: T[] = []
+    for (let page = 1; page <= maxPages; page++) {
+      const listed = await this.gongfeng(z.union([z.array(z.unknown()), z.looseObject({ message: z.string() }).transform(() => [] as unknown[])]),
+        tool, { ...args, page, per_page: perPage })
+      items.push(...validItems(item, listed as unknown[], tally))
+      if ((listed as unknown[]).length < perPage) break
+    }
+    return items
+  }
+  private gongfengTool(tool: string): string {
+    // A tool name is a bare identifier; anything else would be passed to the CLI as another argv word.
+    if (!/^[a-z][a-z0-9_]*$/.test(tool)) throw new Error(`工蜂 calls name an MCP tool, not ${JSON.stringify(tool)}`)
+    return tool
+  }
 }

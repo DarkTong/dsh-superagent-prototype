@@ -107,7 +107,7 @@ describe('feishu source', () => {
     expect(unset.registered).toBe(feishuKind)
     expect(unset.health).toMatchObject({ feishu: { state: 'paused', code: 'feishuCliUnset' }, history: { state: 'paused', code: 'feishuBotMissing' } })
     const problem = new SetupError('feishuBotNotReady', { app: 'cli_bot', status: 'missing' }).problem
-    const refused = await run({ deployment: testDeployment({ feishu: undefined }), feishuProblem: problem })
+    const refused = await run({ deployment: testDeployment({ feishu: undefined }), sourceProblems: { feishu: problem } })
     // A failed bot check waits for the operator's fix and a check; it does not retry by itself like a polling error.
     expect(refused.health.feishu).toEqual({ state: 'paused', detail: problem.detail })
     expect((await run({ configured: () => false })).health.feishu).toEqual({ state: 'paused', detail: 'Waiting for the deployment check', code: 'setupPending' })
@@ -974,7 +974,7 @@ describe('source context', () => {
   it('gives each kind the setup problem whose place it is', () => {
     const feishu: SetupProblem = { place: 'feishu', code: 'feishuNoBot', values: {}, detail: 'No bot' }
     const github: SetupProblem = { place: 'github', code: 'agentCliUnset', values: {}, detail: 'No CLI' }
-    const h = host({ feishuProblem: feishu, setupProblem: github })
+    const h = host({ sourceProblems: { feishu }, setupProblem: github })
     expect(h.context(feishuKind).problem).toBe(feishu)
     expect(h.context(githubKind).problem).toBe(github)
     expect(h.context({ kind: 'probe', health: [] }).problem).toBeUndefined()

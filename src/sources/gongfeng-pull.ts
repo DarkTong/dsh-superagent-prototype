@@ -17,7 +17,7 @@ const mergeThreads = (ticket: Pick<Ticket, 'follows'>, open = false): string[] =
 export const readMerge = async (ctx: SourceContext, project: GongfengProjectRef, iid: number, signal?: AbortSignal): Promise<Merge | undefined> => {
   const found = await ctx.commands.withSignal(signal).gongfeng(
     z.union([z.array(GongfengItemSchema), GongfengItemSchema.transform(item => [item])]), 'search_merge_request', { project_id: project.path, iid })
-  const merge = found[0]
+  const merge = found.find(item => item.iid === iid && (item.project_id == null || item.project_id === project.id))
   return merge ? { ...merge, project } : undefined
 }
 /** The iid and project of a merge request a ticket follows, by the `<source>:<projectId>:mr:<iid>` key it stores. */
@@ -50,6 +50,8 @@ export function claimMerge(ctx: SourceContext, ticketId: string, merge: Merge): 
   const ticket = ctx.tickets.get(ticketId)
   if (!ticket || !liveTicket(ticket)) return 'Ticket ended because its merge request was closed'
   const source = ctx.triggers.get(ticket.origin.triggerId)
+  if (source?.source === 'gongfeng' && ((source.meta.project != null && source.meta.project !== merge.project.path)
+    || (source.meta.projectId != null && String(source.meta.projectId) !== String(merge.project.id)))) return 'Merge request belongs to another project'
   const started = source?.source === 'gongfeng' && source.meta.kind === 'mr' && source.meta.iid === merge.iid
   const opened = agentMerge(merge, ctx.deployment) && ticketBranch(ticket, merge.source_branch ?? '')
   if (!started && !opened) {
