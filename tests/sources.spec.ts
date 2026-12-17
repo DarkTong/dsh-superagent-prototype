@@ -339,7 +339,9 @@ describe('github source', () => {
     // A mention of the agent addresses it, whatever the case; the agent's own messages are automated.
     expect(commentTrigger({ id: 9, body: '@Agent-Bot please fix', user: { login: 'alice', type: 'User' } }, { number: 7, isPr: true }, 'conversation', 'agent-bot')).toMatchObject({ human: true, addressed: 'mention' })
     expect(commentTrigger({ id: 10, body: 'mail@agent-bot.example', user: { login: 'alice', type: 'User' } }, { number: 7, isPr: true }, 'conversation', 'agent-bot')).not.toHaveProperty('addressed')
-    expect(commentTrigger({ id: 11, body: 'pushed', user: { login: 'Agent-Bot', type: 'User' } }, { number: 7, isPr: true }, 'conversation', 'agent-bot').human).toBe(false)
+    // On a shared account the agent's own writing is told apart by its marker, not by the login: a comment without one is the person's.
+    expect(commentTrigger({ id: 11, body: 'pushed', user: { login: 'Agent-Bot', type: 'User' } }, { number: 7, isPr: true }, 'conversation', 'agent-bot').human).toBe(true)
+    expect(commentTrigger({ id: 12, body: 'done\n\n<!-- dsh-superagent:x -->', user: { login: 'Agent-Bot', type: 'User' } }, { number: 7, isPr: true }, 'conversation', 'agent-bot').human).toBe(false)
   })
   it('reads the address of an Issue, a PR or a review comment of the repository, and nothing else', () => {
     expect(githubAddress('https://api.github.com/repos/acme/widgets/pulls/9', 'acme/widgets')).toEqual({ number: 9, pr: true })
@@ -484,7 +486,7 @@ describe('github source', () => {
     h.store.threads.save(thread)
     const comment = (id: number, login: string, at: string, body: string) => ({ id, body, user: { login }, created_at: at, updated_at: at })
     github(h, { 'issues/7': { ...issue(7, { title: 'Fix the margin' }), pull_request: { url: 'x' } }, 'pulls/7': openPull(7),
-      'issues/7/comments': [comment(1, 'agent-bot', '2026-09-01T01:00:00Z', 'mine'), comment(2, 'a', '2026-08-01T00:00:00Z', 'old'),
+      'issues/7/comments': [comment(1, 'agent-bot', '2026-09-01T01:00:00Z', 'mine\n\n<!-- dsh-superagent:x -->'), comment(2, 'a', '2026-08-01T00:00:00Z', 'old'),
         comment(3, 'b', '2026-09-01T02:00:00Z', 'new')] })
     await pollGithubThreads(h)
     expect(h.receive).toHaveBeenCalledTimes(1)
@@ -834,7 +836,7 @@ describe('github source', () => {
   it('takes in a new Issue from its notification as a Trigger with its body, addressed to the agent when the body mentions it', async () => {
     const h = host()
     // A pull request reported at its Issue address, and an Issue the agent opened itself, add nothing.
-    const agents = { user: { login: 'agent-bot', type: 'User' } }
+    const agents = { user: { login: 'agent-bot', type: 'User' }, body: 'This is by an automated agent, not a human.\n\ndetails' }
     notify(h, [issue(12, { body: '@agent-bot please fix the login' }), issue(13, { pull_request: { url: 'x' } }), issue(14, agents)])
     await pollRound(h)
     expect(h.receive).toHaveBeenCalledOnce()
@@ -966,6 +968,31 @@ describe('github source', () => {
     expect(await observePull(h, endedPull(43, '2026-09-02T00:00:00Z'))).toBe(true)
     expect(h.store.tickets.get('t1')).toMatchObject({ ended: { outcome: 'merged' } })
     expect(claimPull(h, 't1', openPull(30))).toBe('Ticket ended because its PR was closed')
+    h.store.close()
+  })
+})
+
+describe('merged branch cleanup', () => {
+  it.each(['unchanged', 'moved', 'unowned', 'human', 'shared', 'default'])('protects %s branches and never retries an old merge', async scenario => {
+    const h = host()
+    const pr = agentsPull(9, 'agent/my-ticket')
+    const run = vi.spyOn(h.commands, 'run').mockImplementation(async (_, args) => {
+      if (args.includes('--method')) return ''
+      if (args.includes('--paginate')) return JSON.stringify([scenario === 'shared' ? [pr] : []])
+      return JSON.stringify(args[1]!.includes('git/ref/') ? { object: { sha: scenario === 'moved' ? 'def' : 'abc' } }
+        : { default_branch: scenario === 'default' ? pr.head.ref : 'main' })
+    })
+    if (scenario !== 'unowned') {
+      h.store.tickets.save({ ...openTicket('owned'), execution: execution('my-ticket') })
+      await observePull(h, pr)
+    }
+    const merged = { ...pr, state: 'closed', merged: true, merged_at: '2026-09-02T00:00:00Z',
+      ...scenario === 'human' ? { user: { login: 'alice' } } : {} }
+    await observePull(h, merged)
+    await observePull(h, merged)
+    const deletes = run.mock.calls.filter(([, args]) => args.includes('DELETE'))
+    expect(deletes).toHaveLength(scenario === 'unchanged' ? 1 : 0)
+    if (scenario === 'unchanged') expect(deletes[0]![1][1]).toContain('git/refs/heads/agent/my-ticket')
     h.store.close()
   })
 })
@@ -1222,7 +1249,8 @@ describe('observing the GitHub repository', () => {
     const calls = repository(h, { issues: [issue(3, { created_at: at(-24), updated_at: at(1) }),
       issue(4, { created_at: at(2), updated_at: at(2) }),
       { ...issue(5, { created_at: at(3), updated_at: at(3) }), pull_request: { url: 'x' } },
-      issue(6, { created_at: at(4), updated_at: at(4), user: { login: 'agent-bot', type: 'User' } })] })
+      issue(6, { created_at: at(4), updated_at: at(4), user: { login: 'agent-bot', type: 'User' },
+        body: 'This is by an automated agent, not a human.\n\ndetails' })] })
     await pollRound(h)
     // #3 was opened before the Source observed Issues, and #6 is the agent's own.
     expect(h.receive.mock.calls.map(([trigger]) => [trigger.meta.number, trigger.meta.kind, trigger.id]))

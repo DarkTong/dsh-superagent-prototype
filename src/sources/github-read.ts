@@ -3,6 +3,7 @@ import { z } from 'zod'
 import type { ThreadFact } from '../core/index.ts'
 import { validItems, type Commands, type Tally } from '../infra/commands.ts'
 import { CommentSchema, IssueSchema, isHumanLogin, reviewPlace, type GithubComment } from './github-trigger.ts'
+import { automated, automatedBody } from './disclosure.ts'
 import type { ContextMessage, ThreadContext } from './kind.ts'
 
 const CheckSchema = z.looseObject({ name: z.string(), status: z.string(), conclusion: z.string().nullable() })
@@ -72,8 +73,9 @@ export async function pullChecks(commands: Commands, head: string, tally?: Tally
 /** Formats a GitHub comment, review, or issue as a model-facing ContextMessage, marking bots and GitHub Apps because bot messages never authorize work. */
 function githubMessage(item: GithubComment, text: string, id: string): ContextMessage {
   const line = item.line ?? item.original_line
+  const own = automatedBody(item.body) || automated(item.body)
   return { id, from: item.user.login, at: item.created_at ?? item.submitted_at ?? '', text,
-    ...!isHumanLogin(item.user) ? { bot: true } : {}, ...item.html_url ? { url: item.html_url } : {},
+    ...!isHumanLogin(item.user) || own ? { bot: true } : {}, ...item.html_url ? { url: item.html_url } : {},
     ...item.path ? { path: item.path, ...line != null ? { line } : {} } : {} }
 }
 const reviewText = (review: GithubComment): string =>

@@ -9,7 +9,8 @@ import { branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddres
   from './github-trigger.ts'
 import { githubLink, sendGithub } from './github-channel.ts'
 import type { GithubComment, PullRef } from './github-trigger.ts'
-import { observePull, pullsOf, readPull, type Pull } from './github-pull.ts'
+import { observePull, pullEndNotices, pullsOf, readPull, type Pull } from './github-pull.ts'
+import { automated, automatedBody } from './disclosure.ts'
 import { health, sourceContext, type Health, type SourceContext } from './host.ts'
 import { KV } from '../kv.ts'
 import { cursorAt, pause, POLL_HORIZON_MS, pollThreads as pollEach } from './poll.ts'
@@ -224,7 +225,8 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
   for (const item of items) {
     // Stopping mid-stream aborts before advancing the cursor so unread items are retried.
     if (stopped(ctx, round)) throw new Error('The GitHub Source stopped during the poll')
-    if (sameName(item.user.login, login)) continue
+    // A shared account: only the agent's own writing (disclosure line / marker) is skipped, not the person's.
+    if (id === 'issues' ? automatedBody(item.body) || automated(item.body) : automated(item.body)) continue
     if (id === 'issues') {
       const issue = IssueSchema.safeParse(item)
       const pr = issue.success && !!issue.data.pull_request
@@ -352,7 +354,7 @@ async function readNotified(ctx: SourceContext, round: Round, number: number, it
       // An Issue opened by someone other than the agent since the cursor brings its body so a mention in it reaches the gate.
       // A mention added by a later edit to the body is not read: only the author can be the actor of the body.
       const { login } = ctx.deployment.github
-      const opened = Date.parse(issue.created_at) >= Date.parse(since) && !sameName(issue.user.login, login)
+      const opened = Date.parse(issue.created_at) >= Date.parse(since) && !(automatedBody(issue.body) || automated(issue.body))
       if (opened) await ctx.receive(issueTrigger(issue, login))
       await intakeComments(ctx, { number, isPr: false, url: issue.html_url }, since, round)
       nameThread(ctx, number, issue.title)
@@ -362,7 +364,7 @@ async function readNotified(ctx: SourceContext, round: Round, number: number, it
     const pr = await pull(ctx, round, number)
     // Emit a PR description trigger for PRs opened since the cursor; its ID is the same as the one produced by the repository PR stream.
     const { login } = ctx.deployment.github
-    if (pr.created_at && Date.parse(pr.created_at) >= Date.parse(since) && !sameName(pr.user.login, login)) {
+    if (pr.created_at && Date.parse(pr.created_at) >= Date.parse(since) && !(automatedBody(pr.body) || automated(pr.body))) {
       const opened = { number, title: pr.title ?? '', body: pr.body, user: pr.user, created_at: pr.created_at, html_url: pr.html_url }
       await ctx.receive(pullTrigger(opened, login))
     }
@@ -394,7 +396,7 @@ async function intakeComments(ctx: SourceContext, ref: PullRef, since: string, r
       if (stopped(ctx, round)) throw new Error('The GitHub Source stopped during the poll')
       const timestamp = Date.parse(comment.updated_at ?? comment.submitted_at ?? comment.created_at ?? '')
       if (!Number.isFinite(timestamp) || timestamp < Date.parse(since)) continue
-      if (sameName(comment.user.login, login)) continue
+      if (automated(comment.body)) continue
       // A review decision without a body still reaches the ticket: a worker may be waiting for that approval.
       const trigger = commentTrigger(comment, ref, kind, login)
       if (trigger.text) await ctx.receive(trigger)
@@ -410,7 +412,39 @@ export async function pollTicketPulls(ctx: SourceContext, signal?: AbortSignal, 
       if (pr.state !== 'closed' && !pr.merged) await pollChecks(ctx, round, number, pr)
     } catch (error) { if (!stopped(ctx, round)) failed(ctx, round, number, error) }
   }
+  await pollEndedPulls(ctx, round)
 }
+/**
+ * Observes the terminal state of PRs followed by tickets that already ended (e.g. a person stopped the ticket while its PR
+ * was still open). `closePull` only reports to open tickets, so without this such a PR's merge is never seen. Each PR is
+ * notified once per ended ticket, and the ticket's own state is left untouched.
+ */
+async function pollEndedPulls(ctx: SourceContext, round: Round): Promise<void> {
+  const horizon = Date.parse(round.started) - POLL_HORIZON_MS
+  const ended = ctx.tickets.list().filter(ticket => ticket.ended && (ticket.follows ?? [])
+    .some(follow => !follow.closed && pullNumberOf(follow.thread) !== undefined))
+    .flatMap(ticket => (ticket.follows ?? []).filter(follow => !follow.closed && pullNumberOf(follow.thread) !== undefined)
+      .map(follow => ({ ticket, number: pullNumberOf(follow.thread)! })))
+    .filter(({ ticket, number }) => {
+      const seen = ctx.state.get(KV.github.terminal(ticket.id, number))
+      return !seen && Date.parse(ticket.ended!.at) >= horizon
+    })
+  for (const { ticket, number } of ended.slice(0, 10)) {
+    if (stopped(ctx, round)) return
+    try {
+      const pr = await pull(ctx, round, number)
+      if (pr.state !== 'closed' && !pr.merged) continue
+      const at = pr.merged_at ?? pr.closed_at ?? round.started
+      const outcome = pr.merged ? 'merged' as const : 'closed' as const
+      const request = ctx.triggers.get(ticket.origin.triggerId)?.text ?? ''
+      const closed = { ...ticket, ended: { ...ticket.ended!, at, outcome }, follows: (ticket.follows ?? []).map(follow =>
+        follow.thread === `${SOURCE}:${number}` ? { ...follow, closed: { at, outcome } } : follow) }
+      for (const message of pullEndNotices(closed, request, ctx.deployment.repository)) ctx.notify(message)
+      ctx.state.set(KV.github.terminal(ticket.id, number), at)
+    } catch (error) { if (!stopped(ctx, round)) failed(ctx, round, number, error) }
+  }
+}
+const pullNumberOf = (thread: string): number | undefined => thread.startsWith(`${SOURCE}:`) ? Number(thread.slice(SOURCE.length + 1)) : undefined
 /** Polls a PR's CI checks; only changes after the first baseline observation become Triggers. */
 async function pollChecks(ctx: SourceContext, round: Round, number: number, pr: Pull): Promise<void> {
   const snapshot = await pullChecks(ctx.commands.withSignal(round.signal), pr.head.sha, round.tally)

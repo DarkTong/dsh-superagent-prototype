@@ -56,6 +56,10 @@ export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull): strin
  */
 export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean> {
   const ended = pr.state === 'closed' || !!pr.merged
+  // Only the transition that closes a ticket's own PR may clean up its branch.
+  // Polling a notification or revisiting a historic merge must never delete a reused ref.
+  const cleanup = pr.merged && agentPull(pr, ctx.deployment) && ctx.tickets.open().some(ticket =>
+    ticketBranch(ticket, pr.head.ref) && ticket.follows?.some(f => f.own && !f.closed && f.thread === `github:${pr.number}`))
   if (ended) closePull(ctx, pr)
   else {
     const candidates = agentPull(pr, ctx.deployment) ? ctx.tickets.open().filter(ticket => ticketBranch(ticket, pr.head.ref)) : []
@@ -65,7 +69,28 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
     if (ticket && (reopened || pullsOf(ticket, true).every(number => number === pr.number))) claimPull(ctx, ticket.id, pr)
   }
   ctx.threads.describe(`github:${pr.number}`, { facts: { autoMerge: !ended && pr.auto_merge != null ? AUTO_MERGE_ON : null } })
+  if (cleanup) await deleteMergedBranch(ctx, pr)
   return ended
+}
+/** Deletes the head branch of a merged PR, keeping the default branch and any branch another open PR still uses. A failure to delete never blocks the ticket's end. */
+async function deleteMergedBranch(ctx: SourceContext, pr: Pull): Promise<void> {
+  const branch = pr.head?.ref
+  if (!branch || !pr.head?.repo?.full_name || !sameName(pr.head.repo.full_name, ctx.deployment.repository)) return
+  try {
+    const repository = await ctx.commands.api(z.looseObject({ default_branch: z.string() }), '')
+    if (branch === repository.default_branch) return
+    // Another open PR from the same branch would lose its head if it were deleted.
+    const tally = { skipped: 0 }
+    const open = await ctx.commands.pages(z.object({ head: z.object({ ref: z.string() }) }), 'pulls?state=open&per_page=100', tally)
+    if (tally.skipped || open.some(other => other.head.ref === branch)) return
+    const ref = branch.split('/').map(encodeURIComponent).join('/')
+    const current = await ctx.commands.api(z.object({ object: z.object({ sha: z.string() }) }), `git/ref/heads/${ref}`)
+    if (!pr.head.sha || current.object.sha !== pr.head.sha) return
+    // A successful DELETE has an empty body.
+    await ctx.commands.api(`git/refs/heads/${ref}`, '--method', 'DELETE')
+  } catch (error) {
+    ctx.threads.patch(`github:${pr.number}`, { branchDeleteError: String(error) })
+  }
 }
 function bind(ctx: SourceContext, ticketId: string, pr: Pull, own: boolean): void {
   ctx.atomic(() => {

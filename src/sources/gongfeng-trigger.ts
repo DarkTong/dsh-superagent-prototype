@@ -2,22 +2,10 @@
 import { z } from 'zod'
 import { key, type ChannelRef, type Trigger } from '../core/index.ts'
 
+export { AUTOMATION_MARKER, automated, DISCLOSURE, automatedBody } from './disclosure.ts'
+import { automated, automatedBody } from './disclosure.ts'
+
 export const SOURCE = 'gongfeng'
-/**
- * The machine-readable mark of this agent's own writing. 工蜂 has no separate bot account here, so the agent acts as a
- * person's account and must be told apart from that person by what it writes: every comment it posts ends with this
- * marker, and every issue or merge request it opens begins with `DISCLOSURE`.
- */
-export const AUTOMATION_MARKER = /<!--\s*dsh-superagent:[^\s>]+\s*-->\s*$/
-/** True when `text` was written by this agent rather than by the account it shares with a person. */
-export const automated = (text: string | null | undefined): boolean => AUTOMATION_MARKER.test(text ?? '')
-/** The human-visible line that begins every issue, merge request and comment this agent writes on 工蜂. */
-export const DISCLOSURE = 'This is by an automated agent, not a human.'
-/**
- * True when an issue's or merge request's body is this agent's own work. Its description opens with `DISCLOSURE`, since a
- * description carries no marker; a person quoting that line from further down their text is not claiming to be the agent.
- */
-export const automatedBody = (text: string | null | undefined): boolean => (text ?? '').trimStart().startsWith(DISCLOSURE)
 /** Who a 工蜂 account is: an ordinary user, or a bot the project provisions for a group access token. */
 export const GongfengUserSchema = z.looseObject({ id: z.number(), username: z.string(), name: z.string().nullish(), state: z.string().nullish() })
 export type GongfengUser = z.infer<typeof GongfengUserSchema>
