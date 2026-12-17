@@ -224,6 +224,8 @@ The panel uses a local HTTP API that agents can also call. `SETUP.md` uses it to
 
 Send requests to `http://127.0.0.1:<port>/orchestrator/api/` with `x-orchestrator-request: 1`. The host must be `127.0.0.1:<port>` or `localhost:<port>`. Missing headers or an `Origin` from another site receive 403.
 
+DSH 0.2.3 and later also answer `401 unauthorized` without the browser-session cookie DSH mints at `GET /?token=<launch token>`, the token printed in the startup log. Mint it once (`curl -c jar 'http://127.0.0.1:<port>/?token=…'`) and send it back as a `Cookie` header; the token changes with every launch, so read the newest log. `scripts/dsh-superagent` does this itself before reading `GET state`.
+
 API saves have the panel's permissions. They can change execution environment and setup account fields, unlike saves made through the main Session's tools.
 
 Agents may rely on these routes and fields. The other routes in `src/app/api.ts` serve the panel and change with it.

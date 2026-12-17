@@ -6,7 +6,11 @@ import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it as test } from 'vitest'
+
+// This suite replaces ps, tmux and dsh with POSIX scripts on PATH. Windows process discovery
+// uses the real machine and cannot be isolated by those stubs. Never launch the controller there.
+const it = test.skipIf(process.platform === 'win32')
 
 let root: string
 let server: Server | undefined
@@ -48,6 +52,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true })
 })
 function run(...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  if (process.platform === 'win32') throw new Error('POSIX process mocks cannot isolate the Windows service controller')
   return new Promise(resolve => execFile('python3', [join(root, 'scripts', 'dsh-superagent'), ...args],
     { env: { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, DSH_SUPERAGENT_PROFILE: '', DSH_SUPERAGENT_URL: '' },
       timeout: 20_000 },

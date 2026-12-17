@@ -62,6 +62,9 @@ declare module '@deepseek-ai/cordis' {
  */
 const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
   'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
+// performance service's write tools stay unavailable; its read-only tools support authorized performance investigations.
+// `submit_share_trace_analysis` queues a trace for analysis, so it writes too.
+const PERF_WRITE_TOOLS = new Set(['mcp__perf__rerun_frame_analysis', 'mcp__perf__submit_share_trace_analysis'])
 /**
  * The shell tool the profile registers: DSH enables the bash tool on POSIX and the pwsh tool on Windows, and
  * `tools.restrict` refuses to name a tool the profile does not have.
@@ -143,14 +146,15 @@ export class Sessions {
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
     })
   }
-  /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
+  /** Resolves or creates session `id` with working directory `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
     const ctx = this.ctx
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
     if ('error' in result && result.error.code === 'session/not-found') {
-      const workspace = await ctx.workspaceRegistry.create(cwd)
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
-      await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
+      // Pass `cwd` alone: registering each managed session's directory as a DSH workspace would add one sidebar
+      // workspace per ticket (or a second orchestrator workspace), and attaching requires a matching workspace path.
+      await ctx.sessionController.create({ sessionId: id as SessionId, cwd,
         agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }
@@ -292,13 +296,22 @@ export class Sessions {
   /**
    * An Executor Session's tools: only the profile's work tools, which DSH requires to be known, and none once its ticket
    * ended. A failed or blocked worker keeps its tools, so a person may continue it in its Session; only automated input waits
-   * (see the executor). Read inherited tools through the parent scope, which includes the preset's tools. The global view
-   * misses preset tools; the agent's own view also includes local tools such as subagent, which restrict refuses to name.
+   * (see the executor). Only inherited tools may appear in restrict. A linked bundle can have a different copy of
+   * dsh-scope from the running host, so prefer the host's own list of restrictable names on the agent.
    */
   private workOnly(agent: Agent, ticketId: string): (() => void)[] {
     const store = this.host.store
     const parent = scopeParentOf(agent)
-    const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
+    const tools = agent.ctx.tools as unknown as {
+      schemas?: (scope: typeof parent) => readonly { name: string }[]
+      names: (scope: typeof parent) => { known: Set<string>; restrictable?: Set<string> }
+    }
+    const inherited = tools.schemas ? undefined : tools.names(agent).restrictable
+    const listed = inherited ? [...inherited] : tools.schemas ? tools.schemas(parent).map(tool => tool.name) : [...tools.names(parent).known]
+    const perfTools = listed
+      .filter(name => name.startsWith('mcp__perf__') && !PERF_WRITE_TOOLS.has(name))
+    const allow = [...WORK_TOOLS, ...perfTools].filter(name =>
+      inherited ? inherited.has(name) && agent.ctx.tools.get(name, agent) : agent.ctx.tools.get(name, parent))
     return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(() => {
       const current = store.tickets.get(ticketId)
       return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined

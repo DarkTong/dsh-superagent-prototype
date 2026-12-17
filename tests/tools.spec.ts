@@ -352,6 +352,16 @@ it('reads a ticket with the ids it is tied to, its reports by assignment, and it
   expect(transcript.preview.length).toBeLessThanOrEqual(80)
 })
 
+it('reads the active worker transcript when DSH omits the legacy inspect method', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 请检查报告'))
+  Object.assign(h.controller, { inspect: undefined })
+  const session = h.agents.get(sessionId)!.session
+  vi.spyOn(session, 'snapshotEvents').mockReturnValue([{ type: 'assistant/message', data: { message: { role: 'assistant',
+    content: [{ type: 'text', text: 'Verified report.' }] } } }] as never)
+  const transcript = await read(`ticket/${ticket.id}/transcript`)
+  expect(JSON.parse(String(transcript.text))).toMatchObject({ preview: 'Verified report.', read: `ticket/${ticket.id}/message/0` })
+})
+
 it('reads a trigger once with the message it replies to and the messages around it on its thread, without the CI runs', async () => {
   const at = (minute: number) => `2026-10-06T00:0${minute}:00.000Z`
   const message = (id: string, minute: number, overrides: Record<string, unknown> = {}) => ({ ...feishu(id, `message ${id}`, { root_id: 'om_root', ...overrides }), at: at(minute) })

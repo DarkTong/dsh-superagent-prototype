@@ -3,6 +3,16 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { RoleModel } from '../policy.ts'
+import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
+
+/** The catalog moved from the session controller to the host model controller in DSH 0.2.3. */
+export function modelCatalog(ctx: Context): Promise<ModelCatalog> {
+  const legacy = ctx.sessionController as unknown as { modelCatalog?: () => Promise<ModelCatalog> }
+  if (legacy.modelCatalog) return legacy.modelCatalog()
+  const models = ctx.get('modelController') as { catalog(): Promise<ModelCatalog> } | undefined
+  if (!models) throw new Error('DSH model catalog is unavailable')
+  return models.catalog()
+}
 
 /** Resolve a configured route through the live provider; catalog membership is not a restriction. */
 export async function resolveRoleModel(ctx: Context, model: RoleModel): Promise<ModelSelection> {

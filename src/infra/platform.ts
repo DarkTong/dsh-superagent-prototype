@@ -3,7 +3,11 @@
  * Windows cannot exec `.cmd`/`.bat` files directly, resolves command names through `PATHEXT`, and git helpers run through
  * Git for Windows' `sh`, which needs forward slashes.
  */
-import { readFileSync } from 'node:fs'
+import { execFile, execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { lstat, mkdir } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
+import { promisify } from 'node:util'
 
 export const isWindows = process.platform === 'win32'
 /** Extensions Windows appends when resolving a bare command name, longest-match order as `PATHEXT` lists them. */
@@ -80,3 +84,53 @@ export function executableNames(name: string): string[] {
 export const shellArgv = (command: string): string[] => isWindows
   ? ['powershell', ...powerShellArgs(command)]
   : ['sh', '-c', command]
+
+/** New Windows directories inherit the parent's ACL even with mode 0700. Create with a protected ACL and
+ * check it again on reuse, without ever resetting permissions on an existing directory. */
+const privateDirectoryScript = `
+$ErrorActionPreference = 'Stop'
+$path = $env:DSH_PRIVATE_DIRECTORY
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl = [System.Security.AccessControl.DirectorySecurity]::new()
+$acl.SetAccessRuleProtection($true, $false)
+$acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+$dir = [System.IO.Directory]::CreateDirectory($path, $acl)
+if ($dir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw 'Unexpected link' }
+$actual = $dir.GetAccessControl()
+$rules = @($actual.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+if (!$actual.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid -or
+    $rules[0].AccessControlType -ne 'Allow' -or $rules[0].FileSystemRights -ne 'FullControl' -or
+    $rules[0].InheritanceFlags -ne 'ContainerInherit,ObjectInherit' -or $rules[0].PropagationFlags -ne 'None') {
+  throw 'Unexpected directory permissions'
+}
+`
+
+const privateDirectoryCommand = (path: string) => ({
+  executable: join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+  args: powerShellArgs(privateDirectoryScript),
+  options: { env: { ...process.env, DSH_PRIVATE_DIRECTORY: resolve(path) }, timeout: 15_000, windowsHide: true },
+})
+
+/** Startup and offline Store tools open the database synchronously. Preserve existing installations' access rules. */
+export function createStateDirectory(path: string): void {
+  if (!isWindows) return void mkdirSync(path, { recursive: true, mode: 0o700 })
+  if (existsSync(path)) return
+  mkdirSync(dirname(path), { recursive: true })
+  const { executable, args, options } = privateDirectoryCommand(path)
+  execFileSync(executable, args, options)
+}
+
+/** The parent is already present. Refuse a shared directory instead of changing its permissions. */
+export async function ensurePrivateDirectory(path: string): Promise<void> {
+  if (isWindows) {
+    const { executable, args, options } = privateDirectoryCommand(path)
+    await promisify(execFile)(executable, args, options)
+      .catch(cause => { throw new Error('Cannot verify a private Windows report directory', { cause }) })
+  } else {
+    await mkdir(path, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EEXIST') throw error
+    })
+    const info = await lstat(path)
+    if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o077)) throw new Error('Expected a private report directory')
+  }
+}

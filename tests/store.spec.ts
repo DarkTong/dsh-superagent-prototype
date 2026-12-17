@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
+import { execFileSync } from 'node:child_process'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Store, SCHEMA_VERSION } from '../src/app/store.ts'
 import { MemoryRepositories, key, type Assignment, type Decision, type Repositories, type Thread, type Ticket } from '../src/core/index.ts'
@@ -249,6 +250,20 @@ it('lists in the same order in SQLite and in memory, and undoes a failed nested 
 it('creates the state directory for its owner alone, and the database readable by its owner alone', () => {
   const path = join(directory, 'state', 'orchestrator.sqlite')
   new Store(path).close()
+  if (process.platform === 'win32') {
+    // Node's mode bits on Windows expose writeability. Check the actual directory and file access rules.
+    const permissions = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+      $ErrorActionPreference = 'Stop'
+      $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+      foreach ($acl in @([System.IO.Directory]::GetAccessControl($env:TEST_STATE), [System.IO.File]::GetAccessControl($env:TEST_DATABASE))) {
+        $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+        if ($rules.Count -eq 1 -and $rules[0].IdentityReference.Value -eq $sid -and $rules[0].AccessControlType -eq 'Allow' -and
+            $rules[0].FileSystemRights -eq 'FullControl') { 'private' }
+      }
+    `], { env: { ...process.env, TEST_STATE: dirname(path), TEST_DATABASE: path }, windowsHide: true, encoding: 'utf8' })
+    expect(permissions.trim().split(/\r?\n/)).toEqual(['private', 'private'])
+    return
+  }
   expect([statSync(dirname(path)).mode & 0o777, statSync(path).mode & 0o777]).toEqual([0o700, 0o600])
 })
 

@@ -13,12 +13,21 @@ interface Jobs {
   kill(id: string, caller: string, reason?: string): unknown
   readonly events: { subscribe(filter: { owner: string }, listener: (event: { type: string }) => void): () => void }
 }
-/** What the Executor uses of DSH's subagents: joining a worker's subagents that work, its subagents, and releasing them. */
-interface Subagents {
+/** Older DSH releases expose direct children, newer releases manage a worker's entire tree. */
+interface ChildRuntime {
   waitForChildren(parent: Agent): Promise<boolean>
   listChildren(parentSessionId: string): Promise<readonly { id: string }[]>
   drainChildren(parent: Agent, childIds: readonly string[]): Promise<void>
 }
+interface TreeRuntime {
+  waitForTreeWork(root: Agent): Promise<boolean>
+  listDescendants(root: SessionId, signal?: AbortSignal): Promise<readonly (
+    | { kind: 'child'; id: SessionId; activity: 'running' | 'inactive' }
+    | { kind: 'diagnostic'; id: SessionId }
+  )[]>
+  interrupt(id: SessionId, authority: { kind: 'ancestor'; agent: Agent }): void
+}
+type Subagents = ChildRuntime | TreeRuntime
 /** How long a stop waits for a killed job to end, collecting its end so the worker is not woken to hear of it. */
 const KILL_WAIT_MS = 10_000
 /** How long a release of subagents may take; it can hold up a shutdown, so DSH's own callers bound it too. */
@@ -49,7 +58,8 @@ const joins = new WeakMap<Agent, Promise<boolean>>()
 function childrenEnd(subagents: Subagents, agent: Agent): Promise<boolean> {
   let join = joins.get(agent)
   if (!join) {
-    join = subagents.waitForChildren(agent).finally(() => { joins.delete(agent) })
+    const pending = 'waitForChildren' in subagents ? subagents.waitForChildren(agent) : subagents.waitForTreeWork(agent)
+    join = pending.finally(() => { joins.delete(agent) })
     joins.set(agent, join)
   }
   return join
@@ -115,7 +125,7 @@ export async function killJobs(ctx: Context, sessionId: string, reason: string, 
   const collected = live.map(job => jobs!.wait(job.id, KILL_WAIT_MS, sessionId).catch(() => undefined))
   for (const job of live) try { jobs!.kill(job.id, sessionId, reason) } catch (error) { failures.push(error) }
   await Promise.all(collected)
-  if (failures.length) throw new AggregateError(failures, `Killing the shell jobs of ${sessionId} failed`)
+  if (failures.length) throw new AggregateError(failures, `Killing the shell jobs of ${sessionId} failed${causes(failures)}`)
 }
 
 /**
@@ -134,17 +144,36 @@ export async function collectJob(ctx: Context, sessionId: string, job: { id: str
 }
 
 /**
- * Release the worker's live subagents, for a bounded time. DSH delivers each one's end to the worker before the release
- * returns, which wakes it, so the worker's turn is cancelled after, keeping its inbox when `keepInbox`, and the stop ends
- * with that turn. Its Session still admits subagents.
+ * An assignment or plugin reload may reuse the same worker. DSH's drainDescendants permanently closes
+ * that root to new children, so leave root teardown to DSH. Interrupt descendants before their parents.
  */
+async function interruptTree(tree: TreeRuntime, agent: Agent, live: SessionId[]): Promise<void> {
+  const failures: unknown[] = []
+  for (const id of live.reverse()) {
+    try { tree.interrupt(id, { kind: 'ancestor', agent }) }
+    catch (error) { failures.push(error) }
+  }
+  try { await until(childrenEnd(tree, agent), undefined, DRAIN_LIMIT_MS) }
+  catch (error) { failures.push(error) }
+  if (failures.length) throw new AggregateError(failures, 'Stopping the subagent tree failed' + causes(failures))
+}
+
+/** Stop the worker's live subagents, then cancel the turn their results may have woken. */
 export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = false): Promise<void> {
   const subagents = subagentsOf(ctx)
   if (!subagents) return
-  // The catalog lists every subagent the Session had; one that ended has no agent.
-  const live = (await subagents.listChildren(agent.id)).map(child => child.id).filter(id => ctx.agents.get(id as SessionId))
-  if (!live.length) return
-  try { await until(subagents.drainChildren(agent, live), undefined, DRAIN_LIMIT_MS) }
+  let release: Promise<unknown>
+  if ('listChildren' in subagents) {
+    const live = (await subagents.listChildren(agent.id)).map(child => child.id).filter(id => ctx.agents.get(id as SessionId))
+    if (!live.length) return
+    release = until(subagents.drainChildren(agent, live), undefined, DRAIN_LIMIT_MS)
+  } else {
+    const rows = await subagents.listDescendants(agent.id, AbortSignal.timeout(DRAIN_LIMIT_MS))
+    const live = rows.flatMap(row => row.kind === 'child' && row.activity === 'running' ? [row.id] : [])
+    if (!live.length) return
+    release = interruptTree(subagents, agent, live)
+  }
+  try { await release }
   finally {
     if (agent.status !== 'idle') cancelled.add(agent)
     agent.cancel({ kind: 'user' }, { keepInbox })
@@ -161,5 +190,16 @@ export async function stopBackground(ctx: Context, sessionId: string, reason: st
   await killJobs(ctx, sessionId, reason).catch((error: unknown) => { failures.push(error) })
   const agent = ctx.agents.get(sessionId as SessionId)
   if (agent) await stopSubagents(ctx, agent, keepInbox).catch((error: unknown) => { failures.push(error) })
-  if (failures.length) throw new AggregateError(failures, `Stopping the background work of ${sessionId} failed`)
+  if (failures.length) throw new AggregateError(failures, `Stopping the background work of ${sessionId} failed${causes(failures)}`)
+}
+
+/**
+ * The reasons inside `failures`, so a report says what failed rather than only that something did: `String(an
+ * AggregateError)` shows its message alone, which hides the reason every caller needs.
+ */
+export function causes(failures: readonly unknown[]): string {
+  const reasons = failures.map(failure => failure instanceof AggregateError
+    ? `${failure.message} (${causes(failure.errors)})` : failure instanceof Error ? failure.message : String(failure))
+    .filter((text, index, all) => all.indexOf(text) === index)
+  return reasons.length ? `: ${reasons.join('; ')}` : ''
 }

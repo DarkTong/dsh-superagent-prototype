@@ -25,6 +25,8 @@
 | `src/infra/platform.ts` | 绕开包裹脚本会丢掉它 `set` 的环境变量（bot CLI 退回个人配置，`strict mode off`） | 把 `set` 字面量一起提取成环境变量传下去 |
 | `src/infra/platform.ts` | 兜底的 shell 包装用 `-Command` 传命令，引号仍会被 Node 转义破坏 | 改用 `-EncodedCommand`（UTF-16LE base64） |
 | `scripts/dsh-superagent` | `import fcntl`、`ps`、`os.kill(SIGINT)`、tmux | 全部加 Windows 分支（见下） |
+| `scripts/dsh-superagent` | dsh 0.2.3 起 web 全站要 `dsh-auth-*` cookie（只在 `GET /?token=` 时签发），脚本裸请求管理 API 被 401，`status`/`start` 误判「服务没起来」并超时 | `state()` 先从最新日志里取该端口的 launch token 换 cookie（进程内缓存），再带 `Cookie` 调 API |
+| `src/app/sessions.ts` | dsh 0.2.3 删掉 `ctx.tools.schemas(scope)`，worker 会话绑定/恢复时抛 `TypeError: agent.ctx.tools.schemas is not a function`，**升级后任何 worker 都起不来**（飞书消息收得到、没有任何回复） | `workOnly()` 优先用 `schemas`，缺失时退回 `names(scope).known`，仍由 `tools.get()` 校验实际可见性 |
 
 服务脚本的 Windows 分支：
 
@@ -45,6 +47,9 @@
 4. **prepare 命令要写 PowerShell 语法**，原版文档里的 `git -C ... && git ... worktree add` 里 `&&` 在
    PowerShell 7 可用，但 `$DSH_SUPERAGENT_*` 环境变量要用 `$env:DSH_SUPERAGENT_*`。
 5. **Feishu 的 `lark-cli` 每调用一次会多一层 PowerShell**（约 200–400 ms），只影响启动和轮询，不影响常驻消费者。
+6. **dsh ≥ 0.2.3 的管理 API 要 cookie。** 面板和 `/orchestrator/api/*` 只认 `GET /?token=<launch token>` 换来的
+   `dsh-auth-*` cookie，裸请求返回 `401 unauthorized`（`x-orchestrator-request: 1` 不再够）。脚本已自己换 cookie；
+   手工 curl 时先 `curl -c jar "http://127.0.0.1:3082/?token=<最新日志里那个>"`，再 `curl -b jar ...`。
 
 ## 跑起来
 

@@ -9,6 +9,7 @@ and 3 when it runs and waits for setup. A restart fixes neither 2 nor 3: they ne
 """
 
 import argparse
+import http.client
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 WINDOWS = os.name == 'nt'
@@ -126,10 +128,67 @@ def processes(profile):
     return found + [pid] if pid not in found and running(pid, profile) else found
 
 
-def state(url):
+LOG_URL = re.compile(r'http://127\.0\.0\.1:(\d+)/\?token=([A-Za-z0-9_-]+)')
+COOKIES = {}
+
+
+def panel_token(profile, url):
+    """Return the launch token DSH printed in the newest log for `profile` on `url`'s port, or None."""
+    if not ARTIFACTS.is_dir():
+        return None
+    port = urllib.parse.urlsplit(url).port
+    name = re.compile(re.escape(f'dsh-superagent-{profile}-') + r'\d{8}-\d{6}-\d+\.log')
+    logs = sorted((path for path in ARTIFACTS.iterdir() if name.fullmatch(path.name)),
+                  key=lambda path: path.stat().st_mtime, reverse=True)
+    for log in logs:
+        try:
+            text = log.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            continue
+        for found in LOG_URL.finditer(text):
+            if int(found.group(1)) == port:
+                return found.group(2)
+    return None
+
+
+def session_cookie(profile, url):
+    """Exchange the launch token for the browser-session cookie the API requires, or return None.
+
+    DSH 0.2.3 answers every path but a token-bearing `/` with 401 unless the request carries the cookie
+    that `/` mints; the token changes with each launch, so the newest log is its only source. A DSH
+    without that check simply gets a header it ignores.
+    """
+    token = panel_token(profile, url)
+    if token is None:
+        return None
+    cached = COOKIES.get((profile, url, token))
+    if cached is not None:
+        return cached
+    parts = urllib.parse.urlsplit(url)
+    connection = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=2)
+    try:
+        connection.request('GET', '/?token=' + token)
+        response = connection.getresponse()
+        response.read()
+        for value in response.headers.get_all('set-cookie') or []:
+            pair = value.split(';', 1)[0].strip()
+            if pair.startswith('dsh-auth-'):
+                COOKIES[(profile, url, token)] = pair
+                return pair
+    except OSError:
+        pass
+    finally:
+        connection.close()
+    return None
+
+
+def state(url, profile):
     """Fetch health and setup status from the management API, or return None if unreachable."""
-    request = urllib.request.Request(url.rstrip('/') + '/orchestrator/api/state',
-                                     headers={'x-orchestrator-request': '1'})
+    headers = {'x-orchestrator-request': '1'}
+    cookie = session_cookie(profile, url)
+    if cookie:
+        headers['cookie'] = cookie
+    request = urllib.request.Request(url.rstrip('/') + '/orchestrator/api/state', headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=2) as response:
             value = json.load(response)
@@ -169,7 +228,7 @@ def outcome(pids, current):
 
 def status(args):
     pids = processes(args.profile)
-    current = state(args.url) if pids else None
+    current = state(args.url, args.profile) if pids else None
     print(json.dumps({'pids': pids, 'cwd': str(ROOT), 'url': args.url,
                       'manually_stopped': stopped(args.profile), 'health': current and current['health'],
                       'errors': current and current['errors'], 'setup': current and current['setup'],
@@ -214,6 +273,11 @@ def stop(args, intentional=True):
             if time.monotonic() >= deadline:
                 raise RuntimeError('The process tree did not end within 15 s; check the task manager.')
             time.sleep(0.5)
+        if not intentional:
+            # taskkill bypasses the plugin's shutdown hook. Allow its last state lock heartbeat
+            # to age past the 30 s stale interval in runtime.ts, including timestamp rounding.
+            print('Waiting for the previous state lock to expire before restarting.', flush=True)
+            time.sleep(31)
     else:
         for pid in pids:
             terminate(pid)
@@ -291,10 +355,12 @@ def start(args):
     if len(pids) > 1:
         raise RuntimeError('Multiple dsh-superagent processes found; refusing to start another.')
     if not pids:
-        dsh = shutil.which('dsh')
+        # A Windows profile can carry its own compatible DSH without downgrading other installations.
+        local = control(args.profile) / 'runtime' / 'node_modules' / '.bin' / 'dsh.cmd'
+        dsh = str(local) if WINDOWS and local.is_file() else shutil.which('dsh')
         if not dsh or (not WINDOWS and not shutil.which('tmux')):
             raise RuntimeError('Both dsh and tmux must be on PATH.' if not WINDOWS else 'dsh must be on PATH.')
-        if state(args.url) is not None:
+        if state(args.url, args.profile) is not None:
             raise RuntimeError('An existing orchestrator answers at this URL; refusing duplicate startup.')
         stamp = time.strftime('%Y%m%d-%H%M%S')
         log = ARTIFACTS / f'dsh-superagent-{args.profile}-{stamp}-{os.getpid()}.log'
@@ -310,7 +376,7 @@ def start(args):
     (control(args.profile) / 'manually-stopped').unlink(missing_ok=True)
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:
-        current = state(args.url)
+        current = state(args.url, args.profile)
         if processes(args.profile) and runtime_up(current):
             code = status(args)
             if current['setup']:
